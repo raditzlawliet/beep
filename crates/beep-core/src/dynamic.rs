@@ -105,12 +105,14 @@ pub fn scan_process_env(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(i) = rest.find("process.env.") {
         rest = &rest[i + "process.env.".len()..];
+        // Same name runtime reads (hyphens, dots ok); stops at quotes, braces, `;`, spaces...
         let name: String = rest
             .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
             .collect();
+        let name = name.trim_end_matches('.');
         if !name.is_empty() {
-            out.insert(name);
+            out.insert(name.to_string());
         }
     }
     let mut rest = text;
@@ -288,6 +290,10 @@ mod tests {
         assert_eq!(
             scan_process_env(r#"{{process.env.API_KEY}} x process.env.HOME; process.env."#),
             vec!["API_KEY", "HOME"]
+        );
+        assert_eq!(
+            scan_process_env(r#"{{process.env.MY-KEY}} "process.env.a.b" process.env.END."#),
+            vec!["END", "MY-KEY", "a.b"]
         );
     }
 

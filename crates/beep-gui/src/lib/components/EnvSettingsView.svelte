@@ -20,9 +20,11 @@
         onSync?: () => void;
         /** Env files renamed on disk: `[old, new]` path pairs, open tabs follow. */
         onRenamed?: (pairs: [string, string][]) => void;
+        /** Env files deleted on disk: other tabs of them close (a save would re-create the file). */
+        onRemoved?: (paths: string[]) => void;
     }
 
-    let { tab, onOpenFile, twinOf, onSync, onRenamed }: Props = $props();
+    let { tab, onOpenFile, twinOf, onSync, onRenamed, onRemoved }: Props = $props();
 
     let error = $state<string | null>(null);
     let newEnvOpen = $state(false);
@@ -84,10 +86,12 @@
     /** Read the file to edit `current` (`{}` created at the project root if none). */
     async function openCurrent() {
         const name = current;
+        const seq = loadSeq;
         const p = await environment.fileForEdit(envDir, name);
         const twin = twinOf?.(p);
         const text = twin ? (twin.content ?? "") : await invoke<string>("read_file_content", { path: p });
-        if (tab.env?.name !== name) return; // another env picked while reading
+        // another load or an edit happened while reading
+        if (seq !== loadSeq || tab.env?.name !== name) return;
         tab.content = text;
         tab.originalContent = twin ? (twin.originalContent ?? text) : text;
         tab.diskChanged = twin?.diskChanged ?? false;
@@ -107,8 +111,11 @@
                 if (c === "cancel") return false;
                 if (c === "discard") return true; // leaving this env anyway: drop local edits
             }
-            await invoke("save_file_content", { path, content: tab.content });
-            tab.originalContent = tab.content;
+            // Snapshot: edits made while saving stay dirty.
+            const content = tab.content;
+            await invoke("save_file_content", { path, content });
+            if (tab.filePath !== path) return true;
+            tab.originalContent = content;
             tab.diskChanged = false;
             onSync?.();
         }
@@ -127,8 +134,10 @@
         const files = environment.envs.find((e) => e.name === current)?.files.length ?? 1;
         const choice = await confirmDeleteEnv(label(current), shortPath(path), files);
         if (choice === "cancel") return;
+        const gone = choice === "file" ? [path] : (environment.envs.find((e) => e.name === current)?.files ?? [path]);
         await run(async () => {
             await environment.remove(envDir, current, choice === "file" ? path : null);
+            onRemoved?.(gone);
             await load(environment.selected);
         });
     }
@@ -334,6 +343,7 @@
             {#if path}
                 <VarsFileTable content={tab.content} onchange={(v) => {
                     tab.content = v;
+                    loadSeq++; // an in-flight read must not overwrite this edit
                     onSync?.();
                 }} onShowCode={() => path && onOpenFile?.(path)} />
             {:else}

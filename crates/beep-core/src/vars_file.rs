@@ -164,8 +164,12 @@ pub fn rename_env(
     }
     let new_name = env_file_name(Some(to));
     let pairs: Vec<(PathBuf, PathBuf)> = files.iter().map(|f| (f.clone(), f.with_file_name(&new_name))).collect();
-    // Exact name only: on a case-insensitive FS `dev` -> `Dev` would see itself as `dst`.
-    if let Some((_, dst)) = pairs.iter().find(|(_, dst)| has_exact_name(dst)) {
+    // Any existing dst blocks (a case-insensitive FS would overwrite `env.qa.json` with `env.Qa.json`),
+    // except src itself in a case-only rename (`dev` -> `Dev` sees itself as dst there).
+    let is_conflict = |(src, dst): &(PathBuf, PathBuf)| {
+        has_exact_name(dst) || (dst.exists() && !same_name_ignoring_case(src, dst))
+    };
+    if let Some((_, dst)) = pairs.iter().find(|p| is_conflict(p)) {
         return Err(format!("Environment '{to}' already exists ('{}')", dst.display()));
     }
     let mut done = 0;
@@ -202,6 +206,11 @@ pub fn rename_env(
 fn has_exact_name(path: &Path) -> bool {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
     fs::read_dir(dir).is_ok_and(|es| es.flatten().any(|e| e.file_name() == name))
+}
+
+fn same_name_ignoring_case(a: &Path, b: &Path) -> bool {
+    let low = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    low(a) == low(b)
 }
 
 /// Environment names (`env.<name>.json`) found along the cascade, sorted. Default is not listed.
@@ -650,6 +659,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert!(names.contains(&"env.QA.json".to_string()) && !names.contains(&"env.qa.json".to_string()));
         assert_eq!(fs::read_to_string(root.join(".beep/env.QA.json")).unwrap(), r#"{"a": "1"}"#);
+        // other env that differs only in case: rejected on case-insensitive FS (no overwrite)
+        let insensitive = root.join(".beep/env.TAKEN.json").exists();
+        assert_eq!(rename_env(&deep, Some(&root), Some("QA"), "Taken").is_err(), insensitive);
+        assert_eq!(fs::read_to_string(root.join(".beep/env.taken.json")).unwrap(), "{}");
         let _ = fs::remove_dir_all(&root);
     }
 

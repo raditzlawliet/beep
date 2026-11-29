@@ -191,6 +191,12 @@
         }
     }
 
+    /** Env files deleted: close their file tabs (env tab reloads itself), so a save cannot re-create them. */
+    function dropTabsOf(paths: string[]) {
+        tabs = tabs.filter((t) => t.id === ENV_TAB_ID || !t.filePath || !paths.includes(t.filePath));
+        if (!findTab(activeTabId)) activeTabId = tabs[0]?.id ?? "";
+    }
+
     async function loadFileContent(filePath: string) {
         try {
             const raw = await invoke<string>("read_file_content", { path: filePath });
@@ -275,9 +281,13 @@
 
     async function doSave(tab: Tab): Promise<string | null> {
         if (!tab.filePath || tab.content === undefined) return null; // nothing to save
+        // Snapshot: edits made while saving stay dirty; a tab moved to another file is left alone.
+        const path = tab.filePath;
+        const content = tab.content;
         try {
-            await invoke("save_file_content", { path: tab.filePath, content: tab.content });
-            tab.originalContent = tab.content;
+            await invoke("save_file_content", { path, content });
+            if (tab.filePath !== path) return null;
+            tab.originalContent = content;
             tab.diskChanged = false;
             syncSiblings(tab);
             return null;
@@ -598,12 +608,29 @@
     async function handleOpenProject() {
         const selected = await open({ directory: true, multiple: false });
         if (selected && typeof selected === "string") {
-            if (project.path && project.path !== selected) {
-                // Close all file-backed tabs
-                tabs = tabs.filter((t) => !t.filePath?.startsWith(project.path!));
+            // Closed: file tabs of the old project, and the env tab (its dir belongs to the old project).
+            const switching = !!project.path && project.path !== selected;
+            const drop = (t: Tab) =>
+                t.type === "env-settings" || (switching && !!t.filePath?.startsWith(project.path!));
+            const dirtyTabs = tabs.filter((t) =>
+                drop(t) && t.filePath && t.originalContent !== undefined && t.content !== t.originalContent
+            );
+            if (dirtyTabs.length > 0) {
+                const choice = await confirmUnsavedClose(
+                    dirtyTabs.length === 1 ? dirtyTabs[0].label : `${dirtyTabs.length} files`
+                );
+                if (choice === "cancel") return;
+                if (choice === "save") {
+                    for (const tab of dirtyTabs) {
+                        const err = await doSave(tab);
+                        if (err) {
+                            await message(err, { title: "Save Error", kind: "error" });
+                            return;
+                        }
+                    }
+                }
             }
-            // Env tab holds a dir of the old project: never reuse it across projects.
-            tabs = tabs.filter((t) => t.type !== "env-settings");
+            tabs = tabs.filter((t) => !drop(t));
             if (!findTab(activeTabId)) activeTabId = tabs[0]?.id ?? "";
             expandedProject.clear();
             activeFilePath = null;
@@ -1072,6 +1099,7 @@
                         twinOf={(p) => tabs.find((t) => t.id !== ENV_TAB_ID && t.filePath === p)}
                         onSync={() => activeTab && syncSiblings(activeTab)}
                         onRenamed={retargetTabs}
+                        onRemoved={dropTabsOf}
                     />
                 </div>
             {:else if !project.path}
