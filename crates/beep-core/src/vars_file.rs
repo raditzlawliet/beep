@@ -109,6 +109,9 @@ pub fn create_env(project_root: &Path, name: &str) -> Result<PathBuf, String> {
     check_env_name(Some(name))?;
     let dir = project_root.join(VARS_DIR);
     let path = dir.join(env_file_name(Some(name)));
+    if path.is_file() && !has_exact_name(&path) {
+        return Err(format!("Environment '{name}' already exists with other letter case"));
+    }
     if !path.is_file() {
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create '{}': {e}", dir.display()))?;
         fs::write(&path, "{}\n")
@@ -158,7 +161,8 @@ pub fn rename_env(
     }
     let new_name = env_file_name(Some(to));
     let pairs: Vec<(PathBuf, PathBuf)> = files.iter().map(|f| (f.clone(), f.with_file_name(&new_name))).collect();
-    if let Some((_, dst)) = pairs.iter().find(|(_, dst)| dst.exists()) {
+    // Exact name only: on a case-insensitive FS `dev` -> `Dev` would see itself as `dst`.
+    if let Some((_, dst)) = pairs.iter().find(|(_, dst)| has_exact_name(dst)) {
         return Err(format!("Environment '{to}' already exists ('{}')", dst.display()));
     }
     let _guard = ENV_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
@@ -171,6 +175,12 @@ pub fn rename_env(
 ").map_err(|e| format!("Cannot write env file '{}': {e}", first.display()))?;
     }
     Ok(pairs.into_iter().map(|(_, d)| d).collect())
+}
+
+/// `path` exists with exactly this file name (letter case too), read from the folder listing.
+fn has_exact_name(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
+    fs::read_dir(dir).is_ok_and(|es| es.flatten().any(|e| e.file_name() == name))
 }
 
 /// Environment names (`env.<name>.json`) found along the cascade, sorted. Default is not listed.
@@ -608,6 +618,22 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join(".beep/env.old.json")).unwrap(), r#"{"d": "1"}"#);
         assert_eq!(fs::read_to_string(root.join(".beep/env.json")).unwrap(), "{}
 ");
+        // case-only rename works on every FS, disk name follows
+        rename_env(&deep, Some(&root), Some("qa"), "QA").unwrap();
+        let names: Vec<String> = fs::read_dir(root.join(".beep")).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(names.contains(&"env.QA.json".to_string()) && !names.contains(&"env.qa.json".to_string()));
+        assert_eq!(fs::read_to_string(root.join(".beep/env.QA.json")).unwrap(), r#"{"a": "1"}"#);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_env_case_clash() {
+        let root = temp_dir("env-create-case");
+        create_env(&root, "dev").unwrap();
+        // case-insensitive FS sees env.dev.json as env.Dev.json -> reject; case-sensitive -> new file
+        let insensitive = root.join(".beep/env.Dev.json").is_file();
+        assert_eq!(create_env(&root, "Dev").is_err(), insensitive);
         let _ = fs::remove_dir_all(&root);
     }
 
