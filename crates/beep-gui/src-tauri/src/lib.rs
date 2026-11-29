@@ -316,15 +316,20 @@ fn delete_env(
 }
 
 /// Rename env `name` (None = Default) to `newName`: all its files along the cascade.
+/// Returns `[old, new]` path pairs so open tabs can follow.
 #[tauri::command]
 fn rename_env(
     source_file_dir: Option<String>,
     project_root: Option<String>,
     name: Option<String>,
     new_name: String,
-) -> Result<(), String> {
+) -> Result<Vec<(String, String)>, String> {
     let dir = env_dir(&source_file_dir, &project_root).ok_or("No project or file folder")?;
-    rename_env_files(Path::new(&dir), project_root.as_deref().map(Path::new), name.as_deref(), &new_name).map(|_| ())
+    let pairs = rename_env_files(Path::new(&dir), project_root.as_deref().map(Path::new), name.as_deref(), &new_name)?;
+    Ok(pairs
+        .into_iter()
+        .map(|(a, b)| (a.to_string_lossy().to_string(), b.to_string_lossy().to_string()))
+        .collect())
 }
 
 /// Save one value into the selected environment (var popup edit).

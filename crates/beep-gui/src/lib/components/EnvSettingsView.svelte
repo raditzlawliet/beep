@@ -2,7 +2,7 @@
     import { invoke } from "@tauri-apps/api/core";
     import { CheckIcon, FileCodeIcon, PencilIcon, PlusIcon, SearchIcon, Trash2Icon, XIcon } from "@lucide/svelte";
     import { environment, project } from "$lib/app-state.svelte";
-    import { confirmDeleteEnv, confirmUnsavedClose } from "$lib/dialog";
+    import { confirmDeleteEnv, confirmExternalOverwrite, confirmUnsavedClose } from "$lib/dialog";
     import { envNameOf } from "$lib/vars/beep-files";
     import type { Tab } from "$lib/types";
     import VarsFileTable from "$lib/components/VarsFileTable.svelte";
@@ -14,9 +14,15 @@
         tab: Tab;
         /** Open an env file in its own tab. */
         onOpenFile?: (path: string) => void;
+        /** Another open tab holding `path` (one buffer per file: seed from it instead of disk). */
+        twinOf?: (path: string) => Tab | undefined;
+        /** tab.content / originalContent changed: copy to other tabs of the same file. */
+        onSync?: () => void;
+        /** Env files renamed on disk: `[old, new]` path pairs, open tabs follow. */
+        onRenamed?: (pairs: [string, string][]) => void;
     }
 
-    let { tab, onOpenFile }: Props = $props();
+    let { tab, onOpenFile, twinOf, onSync, onRenamed }: Props = $props();
 
     let error = $state<string | null>(null);
     let newEnvOpen = $state(false);
@@ -59,8 +65,11 @@
     }
 
     /** Show env `name`: its first file in load order. Not created yet -> empty state (no file made). */
+    let loadSeq = 0;
     async function load(name: string | null) {
+        const seq = ++loadSeq;
         await environment.refresh(envDir);
+        if (seq !== loadSeq) return; // a later pick won
         tab.env = { dir: envDir, name, loaded: true };
         tab.filePath = undefined;
         tab.content = tab.originalContent = "";
@@ -74,9 +83,14 @@
 
     /** Read the file to edit `current` (`{}` created at the project root if none). */
     async function openCurrent() {
-        const p = await environment.fileForEdit(envDir, current);
-        const text = await invoke<string>("read_file_content", { path: p });
-        tab.content = tab.originalContent = text;
+        const name = current;
+        const p = await environment.fileForEdit(envDir, name);
+        const twin = twinOf?.(p);
+        const text = twin ? (twin.content ?? "") : await invoke<string>("read_file_content", { path: p });
+        if (tab.env?.name !== name) return; // another env picked while reading
+        tab.content = text;
+        tab.originalContent = twin ? (twin.originalContent ?? text) : text;
+        tab.diskChanged = twin?.diskChanged ?? false;
         tab.filePath = p;
         await environment.refresh(envDir);
     }
@@ -87,8 +101,16 @@
         const choice = await confirmUnsavedClose(label(current));
         if (choice === "cancel") return false;
         if (choice === "save" && path) {
+            // Same conflict check as handleSave: file changed on disk since loaded.
+            if (tab.diskChanged) {
+                const c = await confirmExternalOverwrite(label(current));
+                if (c === "cancel") return false;
+                if (c === "discard") return true; // leaving this env anyway: drop local edits
+            }
             await invoke("save_file_content", { path, content: tab.content });
             tab.originalContent = tab.content;
+            tab.diskChanged = false;
+            onSync?.();
         }
         return true;
     }
@@ -130,7 +152,7 @@
         }
         await run(async () => {
             if (!(await settle())) return;
-            await environment.rename(envDir, current, to);
+            onRenamed?.(await environment.rename(envDir, current, to));
             query = "";
             await load(to);
         });
@@ -310,7 +332,10 @@
         </div>
         <div class="flex-1 min-h-0 overflow-y-auto" bind:this={tableEl}>
             {#if path}
-                <VarsFileTable content={tab.content} onchange={(v) => (tab.content = v)} onShowCode={() => path && onOpenFile?.(path)} />
+                <VarsFileTable content={tab.content} onchange={(v) => {
+                    tab.content = v;
+                    onSync?.();
+                }} onShowCode={() => path && onOpenFile?.(path)} />
             {:else}
                 <div class="p-6 flex flex-col items-center gap-2 text-sm opacity-70">
                     <span>"{label(current)}" has no file yet.</span>

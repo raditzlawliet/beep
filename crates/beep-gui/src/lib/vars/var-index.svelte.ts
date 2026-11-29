@@ -332,7 +332,8 @@ export const varIndex = {
 
 /** `process.env.KEY` (SPEC 8.7.1). */
 export function isProcessEnv(key: string): boolean {
-  return /^process\.env\.\w+$/.test(key);
+  // Same as core: any non-whitespace name after the prefix (hyphens, dots ok).
+  return /^process\.env\.\S+$/.test(key);
 }
 
 /** `{{ ... }}` placeholder; group 1 = inner text. */

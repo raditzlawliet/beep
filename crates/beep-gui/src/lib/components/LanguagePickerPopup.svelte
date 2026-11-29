@@ -75,10 +75,16 @@
                 placeholder="Select a language..."
                 spellcheck="false"
                 aria-label="Select language"
+                role="combobox"
+                aria-expanded="true"
+                aria-controls="language-picker-list"
+                aria-autocomplete="list"
+                aria-activedescendant={items[selectedIdx] ? `language-option-${items[selectedIdx]}` : undefined}
             />
-            <div bind:this={listEl} class="max-h-72 overflow-y-auto p-1" role="listbox">
+            <div bind:this={listEl} id="language-picker-list" class="max-h-72 overflow-y-auto p-1" role="listbox" aria-label="Languages">
                 {#each items as lang, i (lang)}
                     <div
+                        id="language-option-{lang}"
                         class="flex items-center justify-between px-2 py-1 text-sm rounded cursor-pointer {i === selectedIdx ? 'bg-primary/80' : 'hover:bg-base-300'}"
                         onclick={() => pick(lang)}
                         onmousemove={() => (selectedIdx = i)}

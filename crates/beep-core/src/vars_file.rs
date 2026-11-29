@@ -145,16 +145,19 @@ pub fn delete_env(
 }
 
 /// Rename env `from` (None = Default) to `to`: every file along the cascade is renamed in place.
-/// Renaming Default leaves a fresh `{}` Default at the project root. Returns the new paths.
+/// Renaming Default leaves a fresh `{}` Default where the first Default file was.
+/// All or nothing: a failed step moves the done files back. Returns `(old, new)` path pairs.
 pub fn rename_env(
     file_dir: &Path,
     project_root: Option<&Path>,
     from: Option<&str>,
     to: &str,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     check_env_name(from)?;
     let to = to.trim();
     check_env_name(Some(to))?;
+    // Lock first: the conflict check and the renames must not interleave with other writers.
+    let _guard = ENV_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
     let files = env_files(file_dir, project_root, from);
     if files.is_empty() {
         return Err("Environment has no file".into());
@@ -165,16 +168,34 @@ pub fn rename_env(
     if let Some((_, dst)) = pairs.iter().find(|(_, dst)| has_exact_name(dst)) {
         return Err(format!("Environment '{to}' already exists ('{}')", dst.display()));
     }
-    let _guard = ENV_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut done = 0;
+    let mut failure = None;
     for (src, dst) in &pairs {
-        fs::rename(src, dst).map_err(|e| format!("Cannot rename '{}': {e}", src.display()))?;
+        if let Err(e) = fs::rename(src, dst) {
+            failure = Some(format!("Cannot rename '{}': {e}", src.display()));
+            break;
+        }
+        done += 1;
     }
-    if from.is_none() {
+    if failure.is_none() && from.is_none() {
         let first = &pairs[0].0;
-        fs::write(first, "{}
-").map_err(|e| format!("Cannot write env file '{}': {e}", first.display()))?;
+        if let Err(e) = fs::write(first, "{}\n") {
+            failure = Some(format!("Cannot write env file '{}': {e}", first.display()));
+        }
     }
-    Ok(pairs.into_iter().map(|(_, d)| d).collect())
+    let Some(err) = failure else { return Ok(pairs) };
+    // Roll back in reverse. Default slot is still free here (the write failed or never ran).
+    let stuck: Vec<String> = pairs[..done]
+        .iter()
+        .rev()
+        .filter(|(src, dst)| fs::rename(dst, src).is_err())
+        .map(|(src, dst)| format!("'{}' (was '{}')", dst.display(), src.display()))
+        .collect();
+    if stuck.is_empty() {
+        Err(err)
+    } else {
+        Err(format!("{err}; rollback failed, check: {}", stuck.join(", ")))
+    }
 }
 
 /// `path` exists with exactly this file name (letter case too), read from the folder listing.
@@ -610,14 +631,19 @@ mod tests {
         assert!(rename_env(&deep, Some(&root), Some("dev"), "a/b").is_err());
         assert!(rename_env(&deep, Some(&root), Some("none"), "x").is_err());
         let moved = rename_env(&deep, Some(&root), Some("dev"), " qa ").unwrap();
-        assert_eq!(moved, vec![root.join(".beep/env.qa.json"), deep.join(".beep/env.qa.json")]);
+        assert_eq!(
+            moved,
+            vec![
+                (root.join(".beep/env.dev.json"), root.join(".beep/env.qa.json")),
+                (deep.join(".beep/env.dev.json"), deep.join(".beep/env.qa.json")),
+            ]
+        );
         assert!(env_files(&deep, Some(&root), Some("dev")).is_empty());
         assert_eq!(fs::read_to_string(root.join(".beep/env.qa.json")).unwrap(), r#"{"a": "1"}"#);
         // Default -> named, Default re-created empty
         rename_env(&root, Some(&root), None, "old").unwrap();
         assert_eq!(fs::read_to_string(root.join(".beep/env.old.json")).unwrap(), r#"{"d": "1"}"#);
-        assert_eq!(fs::read_to_string(root.join(".beep/env.json")).unwrap(), "{}
-");
+        assert_eq!(fs::read_to_string(root.join(".beep/env.json")).unwrap(), "{}\n");
         // case-only rename works on every FS, disk name follows
         rename_env(&deep, Some(&root), Some("qa"), "QA").unwrap();
         let names: Vec<String> = fs::read_dir(root.join(".beep")).unwrap().flatten()
