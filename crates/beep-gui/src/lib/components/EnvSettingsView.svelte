@@ -112,12 +112,14 @@
                 if (c === "discard") return true; // leaving this env anyway: drop local edits
             }
             // Snapshot: edits made while saving stay dirty.
-            const content = tab.content;
-            await invoke("save_file_content", { path, content });
-            if (tab.filePath !== path) return true;
+            // path / current are $derived: capture before the await.
+            const [p, name, content] = [path, current, tab.content];
+            await invoke("save_file_content", { path: p, content });
+            if (tab.filePath !== p || current !== name) return false; // tab moved on meanwhile
             tab.originalContent = content;
             tab.diskChanged = false;
             onSync?.();
+            if (tab.content !== content) return settle(); // edited while saving: ask again
         }
         return true;
     }

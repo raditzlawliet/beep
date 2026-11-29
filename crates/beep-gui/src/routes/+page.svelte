@@ -605,6 +605,38 @@
 
     // -- Project
 
+    /** Save / drop unsaved edits of tabs about to close (`drop`). Same disk-conflict check as Save.
+     *  Asks again when edits came in while saving. false = cancelled or a save failed. */
+    async function settleTabs(drop: (t: Tab) => boolean): Promise<boolean> {
+        const dropped = new Set<string>(); // "discard" picked in the overwrite dialog
+        for (;;) {
+            const dirtyTabs = tabs.filter((t) =>
+                drop(t) && !dropped.has(t.id) && t.filePath && t.originalContent !== undefined && t.content !== t.originalContent
+            );
+            if (dirtyTabs.length === 0) return true;
+            const choice = await confirmUnsavedClose(
+                dirtyTabs.length === 1 ? dirtyTabs[0].label : `${dirtyTabs.length} files`
+            );
+            if (choice === "cancel") return false;
+            if (choice === "dont_save") return true;
+            for (const tab of dirtyTabs) {
+                if (tab.diskChanged) {
+                    const c = await confirmExternalOverwrite(tab.label);
+                    if (c === "cancel") return false;
+                    if (c === "discard") {
+                        dropped.add(tab.id); // tab closes anyway, nothing to reload
+                        continue;
+                    }
+                }
+                const err = await doSave(tab);
+                if (err) {
+                    await message(err, { title: "Save Error", kind: "error" });
+                    return false;
+                }
+            }
+        }
+    }
+
     async function handleOpenProject() {
         const selected = await open({ directory: true, multiple: false });
         if (selected && typeof selected === "string") {
@@ -612,24 +644,7 @@
             const switching = !!project.path && project.path !== selected;
             const drop = (t: Tab) =>
                 t.type === "env-settings" || (switching && !!t.filePath?.startsWith(project.path!));
-            const dirtyTabs = tabs.filter((t) =>
-                drop(t) && t.filePath && t.originalContent !== undefined && t.content !== t.originalContent
-            );
-            if (dirtyTabs.length > 0) {
-                const choice = await confirmUnsavedClose(
-                    dirtyTabs.length === 1 ? dirtyTabs[0].label : `${dirtyTabs.length} files`
-                );
-                if (choice === "cancel") return;
-                if (choice === "save") {
-                    for (const tab of dirtyTabs) {
-                        const err = await doSave(tab);
-                        if (err) {
-                            await message(err, { title: "Save Error", kind: "error" });
-                            return;
-                        }
-                    }
-                }
-            }
+            if (!(await settleTabs(drop))) return;
             tabs = tabs.filter((t) => !drop(t));
             if (!findTab(activeTabId)) activeTabId = tabs[0]?.id ?? "";
             expandedProject.clear();
