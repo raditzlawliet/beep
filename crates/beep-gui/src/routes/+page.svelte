@@ -1137,7 +1137,9 @@
         loading={sending}
         error={reqError}
         language={activeTab?.type === "file"
-            ? (activeTab.language ?? "text")
+            ? (activeTab.filePath && beepJsonKind(activeTab.filePath) && (activeTab.beepView ?? "file") === "file"
+                ? null // `.beep` table view: no editor, no language
+                : (activeTab.language ?? "text"))
             : activeTab?.type === "http-file" && activeTab.viewMode === "code"
               ? (activeTab.language ?? "http")
               : null}
