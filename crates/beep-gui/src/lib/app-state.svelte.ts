@@ -291,7 +291,9 @@ export const environment = {
   },
 
   async refresh(sourceFileDir: string | null) {
-    _envs = await invoke<EnvInfo[]>("list_envs", { sourceFileDir, projectRoot: _projectPath });
+    const p = _projectPath;
+    const envs = await invoke<EnvInfo[]>("list_envs", { sourceFileDir, projectRoot: p });
+    if (p === _projectPath) _envs = envs; // project switched meanwhile -> stale list
   },
 
   /** Path of the file to edit env `name` (null = Default); created at the project root if none exists. */
@@ -310,6 +312,30 @@ export const environment = {
     const path = await invoke<string>("create_env", { projectRoot: _projectPath, name });
     await environment.select(name.trim());
     return path;
+  },
+
+  /** Rename env `name` (null = Default) to `newName` (all its files). The selection follows the renamed vars.
+   *  Returns `[old, new]` file path pairs (open tabs must follow them). */
+  async rename(sourceFileDir: string | null, name: string | null, newName: string): Promise<[string, string][]> {
+    const to = newName.trim();
+    const p = _projectPath;
+    const pairs = await invoke<[string, string][]>("rename_env", { sourceFileDir, projectRoot: p, name, newName: to });
+    await environment.refresh(sourceFileDir);
+    if (p !== _projectPath) return pairs;
+    if (_envSelected === name) await environment.select(to);
+    else await varIndex.refresh();
+    return pairs;
+  },
+
+  /** Delete env `name` files: only `path` or all. Falls back to Default when the selected env is gone. */
+  async remove(sourceFileDir: string | null, name: string | null, path: string | null) {
+    const p = _projectPath;
+    await invoke("delete_env", { sourceFileDir, projectRoot: p, name, path });
+    await environment.refresh(sourceFileDir);
+    if (p !== _projectPath) return;
+    const left = _envs.find((e) => e.name === name)?.files.length ?? 0;
+    if (_envSelected === name && name !== null && left === 0) await environment.select(null);
+    else await varIndex.refresh();
   },
 };
 

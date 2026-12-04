@@ -109,12 +109,108 @@ pub fn create_env(project_root: &Path, name: &str) -> Result<PathBuf, String> {
     check_env_name(Some(name))?;
     let dir = project_root.join(VARS_DIR);
     let path = dir.join(env_file_name(Some(name)));
+    if path.is_file() && !has_exact_name(&path) {
+        return Err(format!("Environment '{name}' already exists with other letter case"));
+    }
     if !path.is_file() {
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create '{}': {e}", dir.display()))?;
         fs::write(&path, "{}\n")
             .map_err(|e| format!("Cannot write env file '{}': {e}", path.display()))?;
     }
     Ok(path)
+}
+
+/// Delete env files of `env` along the cascade: only `only` (must be one of them) or all.
+/// Returns the deleted paths.
+pub fn delete_env(
+    file_dir: &Path,
+    project_root: Option<&Path>,
+    env: Option<&str>,
+    only: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    check_env_name(env)?;
+    let files = env_files(file_dir, project_root, env);
+    let targets: Vec<PathBuf> = match only {
+        Some(p) => files.into_iter().filter(|f| f == p).collect(),
+        None => files,
+    };
+    if only.is_some() && targets.is_empty() {
+        return Err("Not a file of this environment".into());
+    }
+    let _guard = ENV_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    for f in &targets {
+        fs::remove_file(f).map_err(|e| format!("Cannot delete '{}': {e}", f.display()))?;
+    }
+    Ok(targets)
+}
+
+/// Rename env `from` (None = Default) to `to`: every file along the cascade is renamed in place.
+/// Renaming Default leaves a fresh `{}` Default where the first Default file was.
+/// All or nothing: a failed step moves the done files back. Returns `(old, new)` path pairs.
+pub fn rename_env(
+    file_dir: &Path,
+    project_root: Option<&Path>,
+    from: Option<&str>,
+    to: &str,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    check_env_name(from)?;
+    let to = to.trim();
+    check_env_name(Some(to))?;
+    // Lock first: the conflict check and the renames must not interleave with other writers.
+    let _guard = ENV_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    let files = env_files(file_dir, project_root, from);
+    if files.is_empty() {
+        return Err("Environment has no file".into());
+    }
+    let new_name = env_file_name(Some(to));
+    let pairs: Vec<(PathBuf, PathBuf)> = files.iter().map(|f| (f.clone(), f.with_file_name(&new_name))).collect();
+    // Any existing dst blocks (a case-insensitive FS would overwrite `env.qa.json` with `env.Qa.json`),
+    // except src itself in a case-only rename (`dev` -> `Dev` sees itself as dst there).
+    let is_conflict = |(src, dst): &(PathBuf, PathBuf)| {
+        has_exact_name(dst) || (dst.exists() && !same_name_ignoring_case(src, dst))
+    };
+    if let Some((_, dst)) = pairs.iter().find(|p| is_conflict(p)) {
+        return Err(format!("Environment '{to}' already exists ('{}')", dst.display()));
+    }
+    let mut done = 0;
+    let mut failure = None;
+    for (src, dst) in &pairs {
+        if let Err(e) = fs::rename(src, dst) {
+            failure = Some(format!("Cannot rename '{}': {e}", src.display()));
+            break;
+        }
+        done += 1;
+    }
+    if failure.is_none() && from.is_none() {
+        let first = &pairs[0].0;
+        if let Err(e) = fs::write(first, "{}\n") {
+            failure = Some(format!("Cannot write env file '{}': {e}", first.display()));
+        }
+    }
+    let Some(err) = failure else { return Ok(pairs) };
+    // Roll back in reverse. Default slot is still free here (the write failed or never ran).
+    let stuck: Vec<String> = pairs[..done]
+        .iter()
+        .rev()
+        .filter(|(src, dst)| fs::rename(dst, src).is_err())
+        .map(|(src, dst)| format!("'{}' (was '{}')", dst.display(), src.display()))
+        .collect();
+    if stuck.is_empty() {
+        Err(err)
+    } else {
+        Err(format!("{err}; rollback failed, check: {}", stuck.join(", ")))
+    }
+}
+
+/// `path` exists with exactly this file name (letter case too), read from the folder listing.
+fn has_exact_name(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
+    fs::read_dir(dir).is_ok_and(|es| es.flatten().any(|e| e.file_name() == name))
+}
+
+fn same_name_ignoring_case(a: &Path, b: &Path) -> bool {
+    let low = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    low(a) == low(b)
 }
 
 /// Environment names (`env.<name>.json`) found along the cascade, sorted. Default is not listed.
@@ -205,7 +301,7 @@ pub fn write_env_var(
     let new_value = serde_json::Value::String(value.to_string());
     match map.get_mut(key) {
         // long form: only `value` changes, description/enabled/extra fields kept
-        Some(serde_json::Value::Object(entry)) => {
+        Some(serde_json::Value::Object(entry)) if entry.contains_key(VALUE_FIELD) => {
             entry.insert(VALUE_FIELD.to_string(), new_value);
         }
         _ => {
@@ -279,19 +375,20 @@ fn vars_files(beep_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// Text of a scalar JSON value (string as-is, number/bool as text).
-fn scalar_text(value: &serde_json::Value) -> Option<String> {
+/// Text of a var value: string as-is, number/bool as text, array/object as compact JSON; null = none.
+fn value_text(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Number(n) => Some(n.to_string()),
         serde_json::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => serde_json::to_string(value).ok(),
+        serde_json::Value::Null => None,
     }
 }
 
-/// Append one JSON vars file to `out`. Entry = scalar, or `{ "value": scalar,
+/// Append one JSON vars file to `out`. Entry = scalar, array, or `{ "value": any,
 /// "enabled"?: bool, "description"?: string }` (`enabled: false` skipped).
-/// null/arrays/objects without a scalar `value` ignored.
+/// Object/array values resolve to compact JSON. null and objects without `value` ignored.
 fn load_vars_file(path: &Path, scope: VarScope, out: &mut Vec<VarSource>) -> Result<(), String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Cannot read vars file '{}': {e}", path.display()))?;
@@ -310,9 +407,9 @@ fn load_vars_file(path: &Path, scope: VarScope, out: &mut Vec<VarSource>) -> Res
                 if entry.get(ENABLED_FIELD) == Some(&serde_json::Value::Bool(false)) {
                     continue;
                 }
-                entry.get(VALUE_FIELD).and_then(scalar_text)
+                entry.get(VALUE_FIELD).and_then(value_text)
             }
-            other => scalar_text(other),
+            other => value_text(other),
         };
         let Some(text) = text else { continue };
         out.push(VarSource {
@@ -390,8 +487,9 @@ mod tests {
         assert_eq!(vars.get("f"), Some("1.5"));
         assert_eq!(vars.get("b"), Some("true"));
         assert_eq!(vars.get("z"), None);
+        // bare object = long form without `value` -> ignored; bare array = JSON value
         assert_eq!(vars.get("o"), None);
-        assert_eq!(vars.get("arr"), None);
+        assert_eq!(vars.get("arr"), Some("[1]"));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -470,6 +568,19 @@ mod tests {
         assert_eq!(vars.get("d"), None);
         assert_eq!(vars.get("e"), Some("plain"));
 
+        // object / array values in long form resolve to compact JSON
+        write(
+            &root.join(".beep/vars.json"),
+            r#"{"o": {"value": {"a": [1, "x"]}}, "l": {"value": []}, "eo": {"value": {}},
+               "off": {"value": {"a": 1}, "enabled": false}, "n": {"value": null}}"#,
+        );
+        let vars = load_folder_vars(&root, Some(&root)).unwrap();
+        assert_eq!(vars.get("o"), Some(r#"{"a":[1,"x"]}"#));
+        assert_eq!(vars.get("l"), Some("[]"));
+        assert_eq!(vars.get("eo"), Some("{}"));
+        assert_eq!(vars.get("off"), None);
+        assert_eq!(vars.get("n"), None);
+
         // env.vars.set on a long-form key keeps description + extra fields
         write(&root.join(".beep/env.json"), r#"{"t": {"value": "old", "description": "tok", "x": 1}}"#);
         write_env_var(&root, Some(&root), None, "t", "new").unwrap();
@@ -495,6 +606,74 @@ mod tests {
         assert!(env_files(&sub, Some(&root), None).is_empty());
         // existing -> first in load order, nothing created
         assert_eq!(env_file_for_edit(&sub, Some(&root), Some("dev")).unwrap(), p);
+    }
+
+    #[test]
+    fn test_delete_env() {
+        let root = temp_dir("env-delete");
+        let deep = root.join("a");
+        write(&root.join(".beep/env.dev.json"), "{}");
+        write(&deep.join(".beep/env.dev.json"), "{}");
+        write(&root.join(".beep/env.json"), "{}");
+        // not a file of this env
+        assert!(delete_env(&deep, Some(&root), Some("dev"), Some(&root.join(".beep/env.json"))).is_err());
+        let one = delete_env(&deep, Some(&root), Some("dev"), Some(&deep.join(".beep/env.dev.json"))).unwrap();
+        assert_eq!(one, vec![deep.join(".beep/env.dev.json")]);
+        assert_eq!(env_files(&deep, Some(&root), Some("dev")), vec![root.join(".beep/env.dev.json")]);
+        write(&deep.join(".beep/env.dev.json"), "{}");
+        assert_eq!(delete_env(&deep, Some(&root), Some("dev"), None).unwrap().len(), 2);
+        assert!(env_files(&deep, Some(&root), Some("dev")).is_empty());
+        assert!(root.join(".beep/env.json").is_file());
+        assert!(delete_env(&deep, Some(&root), Some("../x"), None).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_rename_env() {
+        let root = temp_dir("env-rename");
+        let deep = root.join("a");
+        write(&root.join(".beep/env.dev.json"), r#"{"a": "1"}"#);
+        write(&deep.join(".beep/env.dev.json"), "{}");
+        write(&root.join(".beep/env.json"), r#"{"d": "1"}"#);
+        write(&root.join(".beep/env.taken.json"), "{}");
+        assert!(rename_env(&deep, Some(&root), Some("dev"), "taken").is_err());
+        assert!(rename_env(&deep, Some(&root), Some("dev"), "a/b").is_err());
+        assert!(rename_env(&deep, Some(&root), Some("none"), "x").is_err());
+        let moved = rename_env(&deep, Some(&root), Some("dev"), " qa ").unwrap();
+        assert_eq!(
+            moved,
+            vec![
+                (root.join(".beep/env.dev.json"), root.join(".beep/env.qa.json")),
+                (deep.join(".beep/env.dev.json"), deep.join(".beep/env.qa.json")),
+            ]
+        );
+        assert!(env_files(&deep, Some(&root), Some("dev")).is_empty());
+        assert_eq!(fs::read_to_string(root.join(".beep/env.qa.json")).unwrap(), r#"{"a": "1"}"#);
+        // Default -> named, Default re-created empty
+        rename_env(&root, Some(&root), None, "old").unwrap();
+        assert_eq!(fs::read_to_string(root.join(".beep/env.old.json")).unwrap(), r#"{"d": "1"}"#);
+        assert_eq!(fs::read_to_string(root.join(".beep/env.json")).unwrap(), "{}\n");
+        // case-only rename works on every FS, disk name follows
+        rename_env(&deep, Some(&root), Some("qa"), "QA").unwrap();
+        let names: Vec<String> = fs::read_dir(root.join(".beep")).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(names.contains(&"env.QA.json".to_string()) && !names.contains(&"env.qa.json".to_string()));
+        assert_eq!(fs::read_to_string(root.join(".beep/env.QA.json")).unwrap(), r#"{"a": "1"}"#);
+        // other env that differs only in case: rejected on case-insensitive FS (no overwrite)
+        let insensitive = root.join(".beep/env.TAKEN.json").exists();
+        assert_eq!(rename_env(&deep, Some(&root), Some("QA"), "Taken").is_err(), insensitive);
+        assert_eq!(fs::read_to_string(root.join(".beep/env.taken.json")).unwrap(), "{}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_env_case_clash() {
+        let root = temp_dir("env-create-case");
+        create_env(&root, "dev").unwrap();
+        // case-insensitive FS sees env.dev.json as env.Dev.json -> reject; case-sensitive -> new file
+        let insensitive = root.join(".beep/env.Dev.json").is_file();
+        assert_eq!(create_env(&root, "Dev").is_err(), insensitive);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

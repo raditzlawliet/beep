@@ -9,6 +9,7 @@
     import { listen } from "@tauri-apps/api/event";
     import { confirmUnsavedClose, confirmExternalOverwrite } from "$lib/dialog";
     import { SvelteSet } from "svelte/reactivity";
+    import { untrack } from "svelte";
     import { showToast } from "$lib/toast.svelte";
     import { varIndex } from "$lib/vars/var-index.svelte";
     import TitleBar from "$lib/components/TitleBar.svelte";
@@ -17,6 +18,7 @@
     import ProjectSidebar from "$lib/components/ProjectSidebar.svelte";
     import TabBar from "$lib/components/TabBar.svelte";
     import FileViewer from "$lib/components/FileViewer.svelte";
+    import EnvSettingsView from "$lib/components/EnvSettingsView.svelte";
     import MainEditorViewer from "$lib/components/MainEditorViewer.svelte";
     import WelcomeScreen from "$lib/components/WelcomeScreen.svelte";
     import MainEditorToolbar from "$lib/components/MainEditorToolbar.svelte";
@@ -97,7 +99,7 @@
             };
         tabs.push(tab);
         activeTabId = node.path;
-        loadFileContent(node.path);
+        seedOrLoad(node.path);
     }
 
     function openFileTabTemp(node: ProjectNode) {
@@ -125,7 +127,74 @@
             tabs.push(tab);
         }
         activeTabId = node.path;
-        loadFileContent(node.path);
+        seedOrLoad(node.path);
+    }
+
+    // One env settings tab; it keeps the env it shows across tab switches.
+    const ENV_TAB_ID = "__env_settings__";
+    function openEnvSettings() {
+        if (findTab(ENV_TAB_ID)) {
+            selectTab(ENV_TAB_ID);
+            return;
+        }
+        tabs.push({
+            id: ENV_TAB_ID,
+            type: "env-settings",
+            label: "Environments",
+            content: "",
+            originalContent: "",
+            persistent: true,
+            env: { dir: envDir, name: null, loaded: false },
+            lastActiveAt: Date.now(),
+        });
+        activeTabId = ENV_TAB_ID;
+    }
+
+    function openEnvFile(path: string) {
+        handleFileDblClick({ name: path.split(/[/\\]/).pop() ?? path, path, is_dir: false });
+    }
+
+    /** Other tabs editing the same file (env settings tab + file tab): one buffer, copied on change. */
+    function syncSiblings(src: Tab) {
+        if (!src.filePath) return;
+        for (const t of tabs) {
+            if (t.id === src.id || t.filePath !== src.filePath) continue;
+            t.content = src.content;
+            t.originalContent = src.originalContent;
+            t.diskChanged = src.diskChanged;
+        }
+    }
+
+    /** New file tab: take the buffer of a tab already holding the file, else read disk. */
+    function seedOrLoad(path: string) {
+        const tab = findTab(path);
+        const twin = tabs.find((t) => t.id !== path && t.filePath === path);
+        if (!tab || !twin) return void loadFileContent(path);
+        tab.content = twin.content;
+        tab.originalContent = twin.originalContent;
+        tab.diskChanged = twin.diskChanged;
+    }
+
+    /** Env files renamed on disk: open tabs follow (path, id, label), unsaved content kept. */
+    function retargetTabs(pairs: [string, string][]) {
+        for (const [from, to] of pairs) {
+            for (const t of tabs) {
+                if (t.filePath !== from) continue;
+                t.filePath = to;
+                if (t.id === from) {
+                    t.id = to;
+                    t.label = to.split(/[/\\]/).pop() ?? to;
+                    if (activeTabId === from) activeTabId = to;
+                }
+            }
+            if (activeFilePath === from) activeFilePath = to;
+        }
+    }
+
+    /** Env files deleted: close their file tabs (env tab reloads itself), so a save cannot re-create them. */
+    function dropTabsOf(paths: string[]) {
+        tabs = tabs.filter((t) => t.id === ENV_TAB_ID || !t.filePath || !paths.includes(t.filePath));
+        if (!findTab(activeTabId)) activeTabId = tabs[0]?.id ?? "";
     }
 
     async function loadFileContent(filePath: string) {
@@ -147,17 +216,20 @@
 
     async function handleExternalChange(filePath: string) {
         // Only open file tabs care (also skips folder events, which cannot be read).
-        const tab = findTab(filePath);
-        if (!tab) return;
+        // The env settings tab edits a file under its own id, so match filePath too.
+        const hit = tabs.filter((t) => t.id === filePath || t.filePath === filePath);
+        if (hit.length === 0) return;
         try {
             const diskContent = await invoke<string>("read_file_content", { path: filePath });
-            const hasEdits = tab.content !== tab.originalContent;
-            if (!hasEdits) {
-                tab.content = diskContent;
-                tab.originalContent = diskContent;
-                tab.diskChanged = false;
-            } else {
-                tab.diskChanged = true;
+            for (const tab of hit) {
+                if (tab.filePath !== filePath) continue; // tab moved to another file while reading
+                if (tab.content === tab.originalContent) {
+                    tab.content = diskContent;
+                    tab.originalContent = diskContent;
+                    tab.diskChanged = false;
+                } else if (tab.content !== diskContent) {
+                    tab.diskChanged = true;
+                }
             }
         } catch (e) {
             console.error(`Failed to handle external change ${filePath}:`, e);
@@ -170,6 +242,7 @@
         const tab = findTab(activeTabId);
         if (!tab) return;
 
+        if (!tab.filePath && tab.type === "env-settings") return; // env not created yet, nothing to save
         if (!tab.filePath) {
             // Untitled tab - Save As
             await handleSaveAs(tab);
@@ -187,6 +260,7 @@
                     tab.content = diskContent;
                     tab.originalContent = diskContent;
                     tab.diskChanged = false;
+                    syncSiblings(tab);
                 } catch (e) {
                     console.error(`Failed to reload ${tab.filePath}:`, e);
                     await message(
@@ -207,10 +281,15 @@
 
     async function doSave(tab: Tab): Promise<string | null> {
         if (!tab.filePath || tab.content === undefined) return null; // nothing to save
+        // Snapshot: edits made while saving stay dirty; a tab moved to another file is left alone.
+        const path = tab.filePath;
+        const content = tab.content;
         try {
-            await invoke("save_file_content", { path: tab.filePath, content: tab.content });
-            tab.originalContent = tab.content;
+            await invoke("save_file_content", { path, content });
+            if (tab.filePath !== path) return null;
+            tab.originalContent = content;
             tab.diskChanged = false;
+            syncSiblings(tab);
             return null;
         } catch (e) {
             const errMsg = `Failed to save "${tab.filePath}": ${typeof e === "string" ? e : (e as Error)?.message ?? String(e)}`;
@@ -258,6 +337,7 @@
                         tab.content = diskContent;
                         tab.originalContent = diskContent;
                         tab.diskChanged = false;
+                        syncSiblings(tab);
                     } catch (e) {
                         console.error(`Failed to reload ${tab.filePath}:`, e);
                         failed.push(tab.label);
@@ -392,6 +472,7 @@
         const tab = findTab(activeTabId);
         if (!tab) return;
         tab.content = newContent;
+        syncSiblings(tab);
         if (!tab.persistent && tab.originalContent !== undefined && newContent !== tab.originalContent) {
             tab.persistent = true;
         }
@@ -524,14 +605,48 @@
 
     // -- Project
 
+    /** Save / drop unsaved edits of tabs about to close (`drop`). Same disk-conflict check as Save.
+     *  Asks again when edits came in while saving. false = cancelled or a save failed. */
+    async function settleTabs(drop: (t: Tab) => boolean): Promise<boolean> {
+        const dropped = new Set<string>(); // "discard" picked in the overwrite dialog
+        for (;;) {
+            const dirtyTabs = tabs.filter((t) =>
+                drop(t) && !dropped.has(t.id) && t.filePath && t.originalContent !== undefined && t.content !== t.originalContent
+            );
+            if (dirtyTabs.length === 0) return true;
+            const choice = await confirmUnsavedClose(
+                dirtyTabs.length === 1 ? dirtyTabs[0].label : `${dirtyTabs.length} files`
+            );
+            if (choice === "cancel") return false;
+            if (choice === "dont_save") return true;
+            for (const tab of dirtyTabs) {
+                if (tab.diskChanged) {
+                    const c = await confirmExternalOverwrite(tab.label);
+                    if (c === "cancel") return false;
+                    if (c === "discard") {
+                        dropped.add(tab.id); // tab closes anyway, nothing to reload
+                        continue;
+                    }
+                }
+                const err = await doSave(tab);
+                if (err) {
+                    await message(err, { title: "Save Error", kind: "error" });
+                    return false;
+                }
+            }
+        }
+    }
+
     async function handleOpenProject() {
         const selected = await open({ directory: true, multiple: false });
         if (selected && typeof selected === "string") {
-            if (project.path && project.path !== selected) {
-                // Close all file-backed tabs
-                tabs = tabs.filter((t) => !t.filePath?.startsWith(project.path!));
-                if (!findTab(activeTabId)) activeTabId = tabs[0]?.id ?? "";
-            }
+            // Closed: file tabs of the old project, and the env tab (its dir belongs to the old project).
+            const switching = !!project.path && project.path !== selected;
+            const drop = (t: Tab) =>
+                t.type === "env-settings" || (switching && !!t.filePath?.startsWith(project.path!));
+            if (!(await settleTabs(drop))) return;
+            tabs = tabs.filter((t) => !drop(t));
+            if (!findTab(activeTabId)) activeTabId = tabs[0]?.id ?? "";
             expandedProject.clear();
             activeFilePath = null;
             await project.open(selected);
@@ -573,7 +688,7 @@
         activeFilePath = null;
 
         // Keep only untitled tabs (no filePath)
-        tabs = tabs.filter((t) => !t.filePath);
+        tabs = tabs.filter((t) => !t.filePath && t.type !== "env-settings");
         if (!findTab(activeTabId)) activeTabId = tabs[0]?.id ?? "";
 
         // Close Project now keep sidebar open
@@ -818,21 +933,32 @@
     );
     // Env lookup dir: a `.beep` file tab looks up from the folder that owns `.beep`.
     let envDir = $derived(basePath?.replace(/[/\\]\.beep$/, "") ?? project.path);
-    let hasActiveFileTab = $derived(activeTab?.type === "file");
+    // env-settings counts as a file tab for Save / Close in the File menu
+    let hasActiveFileTab = $derived(activeTab?.type === "file" || activeTab?.type === "env-settings");
 
     $effect(() => {
         const tab = activeTab;
         if (tab?.filePath) {
             activeFilePath = tab.filePath;
+            const dirs: string[] = [];
             let parent = tab.filePath.replace(/[/\\][^/\\]*$/, "");
             while (parent && parent !== project.path) {
                 expandedProject.add(parent);
+                dirs.unshift(parent);
                 const next = parent.replace(/[/\\][^/\\]*$/, "");
                 if (next === parent) break;
                 parent = next;
             }
+            // Lazy tree: load folders top-down so the file shows (e.g. `.beep` opened from the env picker).
+            untrack(() => void revealDirs(dirs));
         }
     });
+
+    async function revealDirs(dirs: string[]) {
+        for (const d of dirs) {
+            if (!project.isLoaded(d)) await project.expand(d).catch(() => {});
+        }
+    }
 
     // -- Global hotkeys
     registerHotkeys({
@@ -872,6 +998,9 @@
         onSaveAll={handleSaveAll}
         onToggleProjectFocus={toggleProjectFocus}
         onToggleHistoryFocus={toggleHistoryFocus}
+        {envDir}
+        onOpenEnvFile={openEnvFile}
+        onManageEnvs={openEnvSettings}
     />
 
     <div class="flex flex-1 overflow-hidden">
@@ -977,6 +1106,17 @@
                         onContentChange={handleContentChange}
                     />
                 </div>
+            {:else if activeTab?.type === "env-settings"}
+                <div class="flex-1 min-h-0">
+                    <EnvSettingsView
+                        tab={activeTab}
+                        onOpenFile={openEnvFile}
+                        twinOf={(p) => tabs.find((t) => t.id !== ENV_TAB_ID && t.filePath === p)}
+                        onSync={() => activeTab && syncSiblings(activeTab)}
+                        onRenamed={retargetTabs}
+                        onRemoved={dropTabsOf}
+                    />
+                </div>
             {:else if !project.path}
                 <!-- No project + no tab - welcome state -->
                 <WelcomeScreen
@@ -996,12 +1136,10 @@
         response={activeTab?.lastResult?.response ?? request.response}
         loading={sending}
         error={reqError}
-        showEnv={project.path !== null}
-        envDir={envDir}
-        onOpenEnvFile={(path) =>
-            handleFileDblClick({ name: path.split(/[/\\]/).pop() ?? path, path, is_dir: false })}
         language={activeTab?.type === "file"
-            ? (activeTab.language ?? "text")
+            ? (activeTab.filePath && beepJsonKind(activeTab.filePath) && (activeTab.beepView ?? "file") === "file"
+                ? null // `.beep` table view: no editor, no language
+                : (activeTab.language ?? "text"))
             : activeTab?.type === "http-file" && activeTab.viewMode === "code"
               ? (activeTab.language ?? "http")
               : null}
