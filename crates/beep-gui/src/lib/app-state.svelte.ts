@@ -327,6 +327,17 @@ export const environment = {
     return pairs;
   },
 
+  /** Store a secret value of env file `filePath` (OS secret store, never the file). */
+  async setSecret(filePath: string, key: string, value: string) {
+    await invoke("set_secret", { filePath, key, value });
+    await varIndex.refresh();
+  },
+
+  /** Stored secret values of `keys` in env file `filePath` (unset keys left out). */
+  async getSecrets(filePath: string, keys: string[]): Promise<Record<string, string>> {
+    return keys.length ? invoke<Record<string, string>>("get_secrets", { filePath, keys }) : {};
+  },
+
   /** Delete env `name` files: only `path` or all. Falls back to Default when the selected env is gone. */
   async remove(sourceFileDir: string | null, name: string | null, path: string | null) {
     const p = _projectPath;

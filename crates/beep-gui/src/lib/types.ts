@@ -183,6 +183,8 @@ export interface AppConstants {
   platform: string;
   default_headers: [string, string][];
   dynamic_vars: DynamicVarInfo[];
+  /** Secrets use the machine-id encrypted file (no OS secret store). */
+  secret_store_weak: boolean;
 }
 
 // --- Variable insight (matches Rust context::VarSource, DynamicVarInfo) ---
@@ -195,6 +197,8 @@ export interface VarSource {
   value: string;
   /** Folder vars / env file path. */
   origin: string | null;
+  /** Env var marked `"secret": true` (value from the OS secret store; UI masks it). */
+  secret: boolean;
 }
 
 export interface DynamicVarInfo {

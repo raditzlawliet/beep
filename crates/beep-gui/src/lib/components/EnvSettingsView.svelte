@@ -343,7 +343,7 @@
         </div>
         <div class="flex-1 min-h-0 overflow-y-auto" bind:this={tableEl}>
             {#if path}
-                <VarsFileTable content={tab.content} onchange={(v) => {
+                <VarsFileTable content={tab.content} secretFile={path ?? undefined} onchange={(v) => {
                     tab.content = v;
                     loadSeq++; // an in-flight read must not overwrite this edit
                     onSync?.();

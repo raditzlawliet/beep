@@ -38,6 +38,8 @@ export interface VarsRow {
   raw?: unknown;
   /** Long form (`{ "value": ... }`) in the file; extra fields are kept on write. */
   extra?: Record<string, unknown>;
+  /** Env `"secret": true`: `value` lives in the OS secret store, never written to the file. */
+  secret?: boolean;
 }
 
 type Value = string | number | boolean | object;
@@ -68,6 +70,15 @@ export function parseVarsJson(text: string): VarsRow[] | string {
   return Object.entries(obj as Record<string, unknown>).map(([key, v]): VarsRow => {
     // bare object = long form (needs `value`); bare array = object value
     const isLong = typeof v === "object" && v !== null && !Array.isArray(v);
+    if (isLong && (v as Record<string, unknown>).secret === true) {
+      // a `value` next to `secret: true` is ignored (and dropped on write)
+      const { value: _v, secret: _s, enabled, description, ...extra } = v as Record<string, unknown>;
+      return {
+        key, value: "", kind: "string", secret: true, extra,
+        enabled: enabled !== false,
+        description: typeof description === "string" ? description : "",
+      };
+    }
     const inner = isLong ? (v as Record<string, unknown>).value : v;
     const kind = kindOf(inner);
     if (!kind) return { key, value: JSON.stringify(v), enabled: true, description: "", kind: "other", raw: v };
@@ -96,6 +107,14 @@ export function typedValue(r: VarsRow): Value | null {
 /** Short form when enabled, no description, no extra fields and not a `{}` value; else `{ value, description?, enabled?, ...extra }`. */
 function rowEntry(r: VarsRow): unknown {
   if (r.kind === "other") return r.raw;
+  if (r.secret) {
+    return {
+      secret: true,
+      ...(r.description ? { description: r.description } : {}),
+      ...(r.enabled ? {} : { enabled: false }),
+      ...r.extra,
+    };
+  }
   const value = typedValue(r) ?? r.value;
   const extra = r.extra ?? {};
   // a bare `{...}` would read as the long form, so object values (not arrays) stay long

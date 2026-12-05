@@ -760,7 +760,29 @@ Authorization: Bearer {{token}}
 - Same folder cascade and JSON format as `.beep/vars.json` (8.5): project root -> `.http` file folder, deeper wins.
 - Env name = text between `env.` and `.json` (e.g. `env.prod_eu.json` -> `prod_eu`); no `/`, `\`, `:`, spaces or leading dot.
 - Precedence: below file `@var`, above `.beep/vars.json`.
-- `env.vars.set(key, value)` (pre or post script) updates the value for the rest of the send and saves it to disk: into the deepest env file of the selected environment that already has `key`, else into the farthest one (project root, or the `.http` file folder without a project), created if missing. Other keys and their order are kept; the saved value is a JSON string.
+- `env.vars.set(key, value)` (pre or post script) updates the value for the rest of the send and saves it to disk: into the deepest env file of the selected environment that already has `key`, else into the farthest one (project root, or the `.http` file folder without a project), created if missing. Other keys and their order are kept; the saved value is a JSON string. A secret key (8.9.1) is saved to the secret store instead; the file is not changed.
+
+#### 8.9.1 Secret Variables
+
+```json
+{
+  "host": "https://api.example.com",
+  "password": { "secret": true, "description": "your login" }
+}
+```
+
+- Mark an env var secret with the long form `"secret": true`. The file holds the flag, never the value, so it is safe to commit. Each user sets their own value.
+- The value is stored per user, per env file + key, outside the project:
+  - Windows: Credential Manager
+  - macOS: Keychain
+  - Linux: Secret Service (GNOME Keyring, KWallet). Without it: `$XDG_DATA_HOME/beep/secrets.json` (else `~/.local/share/beep/secrets.json`), AES-128-GCM encrypted with a key from `/etc/machine-id`. Weaker: anyone with access to this machine can decrypt it.
+- A secret with no stored value is unknown (left as `{{password}}`).
+- A `value` next to `"secret": true` is ignored.
+- `enabled: false` still skips it.
+- `env.vars.set` on a secret key stores the value as a secret.
+- Renaming an environment moves its secrets; deleting an env file deletes them. Moving the project folder loses them (they are tied to the env file path).
+- Only env files have secrets; `secret` in `.beep/vars*.json` is an ordinary extra field.
+- The sent request, scripts and history see the real value.
 
 ---
 
@@ -1038,7 +1060,8 @@ Authorization: Bearer {{token}}
 | Feature                  | Status |
 | ------------------------ | ------ |
 | Environment: CLI `--env` | TBD    |
-| Secrets (keystore)       | TBD    |
+| Secrets (keystore)       | Done (8.9.1) |
+| CLI `--env-var` override | TBD    |
 | cURL import              | TBD    |
 | Persistence variables    | TBD    |
 | Cookies                  | TBD    |

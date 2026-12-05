@@ -16,6 +16,8 @@ export interface VarEntry {
   note: string | null;
   /** Full origin path (folder json file), for navigate + edit. */
   origin?: string | null;
+  /** Env secret (value from the OS secret store): UI masks it. */
+  secret?: boolean;
 }
 
 /** Navigate / edit handlers for scopes that live in the open tab. Set by the viewer. */
@@ -112,6 +114,7 @@ function buildIndex(): Map<string, VarEntry[]> {
       value: s.value,
       note: s.origin ? shortPath(s.origin) : null,
       origin: s.origin,
+      secret: s.secret,
     });
   }
   return map;

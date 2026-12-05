@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::context::{VarScope, VarSource, VarStore};
+use crate::secrets;
 
 const VARS_DIR: &str = ".beep";
 const VARS_FILE: &str = "vars.json";
@@ -18,6 +19,7 @@ const ENV_PREFIX: &str = "env.";
 const JSON_EXT: &str = ".json";
 const VALUE_FIELD: &str = "value";
 const ENABLED_FIELD: &str = "enabled";
+const SECRET_FIELD: &str = "secret";
 
 /// Load the merged folder variables for a `.http` file in `file_dir`.
 ///
@@ -139,7 +141,12 @@ pub fn delete_env(
     }
     let _guard = ENV_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
     for f in &targets {
+        let keys = secret_keys(f);
         fs::remove_file(f).map_err(|e| format!("Cannot delete '{}': {e}", f.display()))?;
+        // Best effort: a leftover store entry is harmless, the file is gone.
+        for k in keys {
+            let _ = secrets::delete(f, &k);
+        }
     }
     Ok(targets)
 }
@@ -187,7 +194,15 @@ pub fn rename_env(
             failure = Some(format!("Cannot write env file '{}': {e}", first.display()));
         }
     }
-    let Some(err) = failure else { return Ok(pairs) };
+    let Some(err) = failure else {
+        // Best effort: on failure the value stays under the old file name (rename back restores it).
+        for (src, dst) in &pairs {
+            for k in secret_keys(dst) {
+                let _ = secrets::rename(src, dst, &k);
+            }
+        }
+        return Ok(pairs);
+    };
     // Roll back in reverse. Default slot is still free here (the write failed or never ran).
     let stuck: Vec<String> = pairs[..done]
         .iter()
@@ -270,12 +285,19 @@ pub fn write_env_var(
     let _guard = ENV_WRITE_LOCK
         .lock()
         .map_err(|_| "Env write lock poisoned".to_string())?;
-    let existing = load_env_var_sources(file_dir, project_root, env)?
-        .into_iter()
-        .rev()
-        .find(|v| v.key == key)
-        .and_then(|v| v.origin.map(PathBuf::from));
-    let path = match existing {
+    // By key presence, not loaded value: an unset secret must still land in the secret store.
+    let mut existing = None;
+    for f in env_files(file_dir, project_root, env).into_iter().rev() {
+        if let Some(entry) = read_json_map(&f)?.remove(key) {
+            existing = Some((f, is_secret(&entry)));
+            break;
+        }
+    }
+    if let Some((f, true)) = &existing {
+        secrets::set(f, key, value)?;
+        return Ok(f.clone());
+    }
+    let path = match existing.map(|(f, _)| f) {
         Some(p) => p,
         None => {
             let farthest = cascade_dirs(file_dir, project_root)
@@ -286,18 +308,11 @@ pub fn write_env_var(
         }
     };
 
-    let mut crlf = false;
-    let mut map = if path.is_file() {
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read env file '{}': {e}", path.display()))?;
-        crlf = text.contains("\r\n");
-        match serde_json::from_str(&text) {
-            Ok(serde_json::Value::Object(m)) => m,
-            _ => return Err(format!("Env file '{}' must contain a JSON object", path.display())),
-        }
-    } else {
-        serde_json::Map::new()
-    };
+    let crlf = path.is_file()
+        && fs::read_to_string(&path)
+            .map_err(|e| format!("Cannot read env file '{}': {e}", path.display()))?
+            .contains("\r\n");
+    let mut map = read_json_map(&path)?;
     let new_value = serde_json::Value::String(value.to_string());
     match map.get_mut(key) {
         // long form: only `value` changes, description/enabled/extra fields kept
@@ -329,6 +344,31 @@ pub fn write_env_var(
         return Err(write_err(e));
     }
     Ok(path)
+}
+
+/// JSON object of an env file; missing file = empty.
+fn read_json_map(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if !path.is_file() {
+        return Ok(serde_json::Map::new());
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read env file '{}': {e}", path.display()))?;
+    match serde_json::from_str(&text) {
+        Ok(serde_json::Value::Object(m)) => Ok(m),
+        _ => Err(format!("Env file '{}' must contain a JSON object", path.display())),
+    }
+}
+
+/// Long-form entry with `"secret": true`.
+fn is_secret(entry: &serde_json::Value) -> bool {
+    entry.get(SECRET_FIELD) == Some(&serde_json::Value::Bool(true))
+}
+
+/// Keys marked secret in an env file (unreadable file = none).
+fn secret_keys(path: &Path) -> Vec<String> {
+    read_json_map(path)
+        .map(|m| m.into_iter().filter(|(_, v)| is_secret(v)).map(|(k, _)| k).collect())
+        .unwrap_or_default()
 }
 
 /// Folders to read, shallowest first.
@@ -402,12 +442,19 @@ fn load_vars_file(path: &Path, scope: VarScope, out: &mut Vec<VarSource>) -> Res
     };
 
     for (key, value) in map {
+        // Secrets only in env files; a `value` next to `secret: true` is ignored.
+        let secret = scope == VarScope::Env && is_secret(&value);
         let text = match &value {
             serde_json::Value::Object(entry) => {
                 if entry.get(ENABLED_FIELD) == Some(&serde_json::Value::Bool(false)) {
                     continue;
                 }
-                entry.get(VALUE_FIELD).and_then(value_text)
+                if secret {
+                    // Store error = unset (unknown var), never a send failure.
+                    secrets::get(path, &key).ok().flatten()
+                } else {
+                    entry.get(VALUE_FIELD).and_then(value_text)
+                }
             }
             other => value_text(other),
         };
@@ -417,6 +464,7 @@ fn load_vars_file(path: &Path, scope: VarScope, out: &mut Vec<VarSource>) -> Res
             scope,
             value: text,
             origin: Some(path.display().to_string()),
+            secret,
         });
     }
     Ok(())
@@ -737,6 +785,37 @@ mod tests {
         assert_eq!(p, root.join(".beep/env.json"));
         assert_eq!(load_env_vars(&root, Some(&root), None).unwrap().get("token"), Some("t"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_env_secrets() {
+        let root = temp_dir("env-secret");
+        let file = root.join(".beep/env.dev.json");
+        write(&file, r#"{"host": "h", "pw": {"secret": true, "value": "leak"}, "off": {"secret": true, "enabled": false}}"#);
+        // Unset secret: unknown, file value ignored.
+        let vars = load_env_vars(&root, Some(&root), Some("dev")).unwrap();
+        assert_eq!(vars.get("pw"), None);
+        // Script set: goes to the store, file untouched.
+        let before = fs::read_to_string(&file).unwrap();
+        assert_eq!(write_env_var(&root, Some(&root), Some("dev"), "pw", "s3cret").unwrap(), file);
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        let src = load_env_var_sources(&root, Some(&root), Some("dev")).unwrap();
+        let pw = src.iter().find(|v| v.key == "pw").unwrap();
+        assert_eq!((pw.value.as_str(), pw.secret), ("s3cret", true));
+        assert!(!src.iter().any(|v| v.key == "off"));
+        // `secret` in collection vars is not a secret.
+        write(&root.join(".beep/vars.json"), r#"{"v": {"secret": true, "value": "plain"}}"#);
+        assert_eq!(load_folder_vars(&root, Some(&root)).unwrap().get("v"), Some("plain"));
+        // Rename moves the stored value.
+        rename_env(&root, Some(&root), Some("dev"), "qa").unwrap();
+        let qa = load_env_vars(&root, Some(&root), Some("qa")).unwrap();
+        assert_eq!(qa.get("pw"), Some("s3cret"));
+        assert_eq!(secrets::get(&file, "pw").unwrap(), None);
+        // Delete drops it.
+        let qa_file = root.join(".beep/env.qa.json");
+        delete_env(&root, Some(&root), Some("qa"), None).unwrap();
+        assert_eq!(secrets::get(&qa_file, "pw").unwrap(), None);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -124,7 +124,7 @@ function keyOptions(close: string): Completion[] {
   return varIndex.all().map((e) => ({
     label: e.key,
     type: ICON_TYPE[e.icon],
-    detail: e.value ?? e.note ?? "",
+    detail: e.secret ? MASK : (e.value ?? e.note ?? ""),
     apply: e.key + close,
   }));
 }
@@ -200,14 +200,26 @@ function scopeChip(e: VarEntry, cls: string): HTMLElement {
   return chip;
 }
 
-/** Value input + copy button. `onCommit` is set when the value is editable. */
+const MASK = "••••••";
+
+/** `text` with every secret value replaced by the mask (resolved previews may embed them). */
+function maskSecrets(text: string): string {
+  for (const e of varIndex.all()) {
+    if (e.secret && e.value) text = text.split(e.value).join(MASK);
+  }
+  return text;
+}
+
+/** Value input + copy button. `onCommit` is set when the value is editable. `secret` masks the input. */
 function valueField(
   value: string,
   placeholder: string,
   onCommit: ((v: string) => Promise<void>) | null,
+  secret = false,
 ): { dom: HTMLElement; flush: () => void } {
   const field = el("div", "cm-var-field");
   const input = document.createElement("input");
+  if (secret) input.type = "password";
   input.className = "cm-var-input";
   input.value = value;
   input.placeholder = placeholder;
@@ -313,6 +325,7 @@ function hoverView(inner: string, placeholder: string): TooltipView {
     winner.value ?? "",
     winner.value === null ? "(set at runtime)" : "",
     varIndex.canEdit(winner) ? (v) => varIndex.edit(winner, v) : null,
+    winner.secret,
   );
   dom.append(field.dom);
   view.destroy = field.flush;
@@ -323,7 +336,7 @@ function hoverView(inner: string, placeholder: string): TooltipView {
   varIndex
     .preview(placeholder)
     .then((v) => {
-      if (v !== placeholder && v !== winner.value) resolved.textContent = `= ${v}`;
+      if (v !== placeholder && v !== winner.value) resolved.textContent = `= ${maskSecrets(v)}`;
     })
     .catch(() => {});
 
@@ -332,7 +345,7 @@ function hoverView(inner: string, placeholder: string): TooltipView {
     list.append(el("div", "cm-var-others-title", "Overridden"));
     for (const e of rest) {
       const row = el("div", "cm-var-other");
-      row.append(scopeChip(e, "cm-var-chip small"), el("span", "cm-var-value", e.value ?? "(runtime)"));
+      row.append(scopeChip(e, "cm-var-chip small"), el("span", "cm-var-value", e.secret ? MASK : (e.value ?? "(runtime)")));
       list.append(row);
     }
     dom.append(list);

@@ -3,15 +3,61 @@
     import VarInput from "$lib/components/VarInput.svelte";
     import DeleteRowButton from "$lib/components/buttons/DeleteRowButton.svelte";
     import AddRowButton from "$lib/components/buttons/AddRowButton.svelte";
+    import { EyeIcon, EyeOffIcon, LockIcon, LockOpenIcon } from "@lucide/svelte";
+    import { app, environment } from "$lib/app-state.svelte";
+    import { showToast } from "$lib/toast.svelte";
     import { parseVarsJson, serializeVarsJson, typedValue, VAR_KINDS, type VarKind, type VarsRow } from "$lib/vars/beep-files";
 
     interface Props {
         content: string;
         onchange: (content: string) => void;
         onShowCode: () => void;
+        /** Env file path: enables secret rows (value in the OS secret store). Unset for collection vars. */
+        secretFile?: string;
     }
 
-    let { content, onchange, onShowCode }: Props = $props();
+    let { content, onchange, onShowCode, secretFile }: Props = $props();
+
+    // Secret values by key (from the store, never from the file) + keys shown in clear.
+    let secretValues = $state<Record<string, string>>({});
+    let revealed = $state<Set<string>>(new Set());
+    let _secretSeq = 0;
+
+    async function loadSecrets(list: VarsRow[]) {
+        const seq = ++_secretSeq;
+        if (!secretFile) return;
+        const keys = list.filter((r) => r.secret).map((r) => r.key);
+        try {
+            const values = await environment.getSecrets(secretFile, keys);
+            if (seq === _secretSeq) secretValues = values;
+        } catch (e) {
+            showToast("Secret store", String(e));
+        }
+    }
+
+    async function saveSecret(key: string, value: string): Promise<boolean> {
+        if (!secretFile || !key.trim()) return false;
+        try {
+            await environment.setSecret(secretFile, key, value);
+            secretValues[key] = value;
+            return true;
+        } catch (e) {
+            showToast("Secret not saved", String(e));
+            return false;
+        }
+    }
+
+    /** On: value moves to the store, the file keeps only the flag. Off: value back into the file. */
+    async function toggleSecret(idx: number) {
+        const r = rows[idx];
+        if (r.secret) {
+            updateRow(idx, { secret: false, kind: "string", value: secretValues[r.key] ?? "" });
+        } else if (r.key.trim() === "") {
+            showToast("Secret", "Set a key first");
+        } else if (await saveSecret(r.key, r.value)) {
+            updateRow(idx, { secret: true, kind: "string", value: "" });
+        }
+    }
 
     let rows = $state<VarsRow[]>([]);
     let error = $state<string | null>(null);
@@ -27,6 +73,7 @@
         } else {
             error = null;
             rows = parsed;
+            loadSecrets(parsed);
         }
     });
 
@@ -58,12 +105,28 @@
     }
 </script>
 
+{#snippet lockButton(i: number, row: VarsRow)}
+    {#if secretFile}
+        <button class="btn btn-ghost btn-xs btn-square shrink-0 tooltip tooltip-top tooltip-end {row.secret ? 'text-warning' : 'opacity-40 hover:opacity-100'}"
+            data-tip={row.secret ? "Secret: stored on this machine, not in the file. Click to store in the file" : "Make secret: store the value on this machine, not in the file"}
+            aria-label={row.secret ? "Turn off secret" : "Make secret"} aria-pressed={row.secret}
+            onclick={() => toggleSecret(i)}>
+            {#if row.secret}<LockIcon size={14} />{:else}<LockOpenIcon size={14} />{/if}
+        </button>
+    {/if}
+{/snippet}
+
 {#if error}
     <div class="p-4 text-sm flex flex-col items-start gap-2">
         <span class="text-error">Invalid JSON: {error}</span>
         <button class="btn btn-xs" onclick={onShowCode}>Open code view</button>
     </div>
 {:else}
+    {#if secretFile && app.constants?.secret_store_weak && rows.some((r) => r.secret)}
+        <div class="px-2 py-1 text-xs text-warning">
+            No OS secret store: secrets are kept in a machine-id encrypted file (weaker; anyone on this machine can decrypt).
+        </div>
+    {/if}
     <table class="table table-xs table-pin-rows table-fixed w-full">
         <thead>
             <tr>
@@ -86,12 +149,32 @@
                             onchange={(e) => updateRow(i, { enabled: (e.target as HTMLInputElement).checked })} />
                     </td>
                     <td>
+                        <!-- secret key is read-only: its stored value is keyed by name (turn secret off to rename) -->
                         <input class="input input-ghost input-xs w-full font-mono p-0"
-                            placeholder="Key" value={row.key}
+                            placeholder="Key" value={row.key} readonly={row.secret}
                             oninput={(e) => updateRow(i, { key: (e.target as HTMLInputElement).value })} />
                     </td>
                     <td colspan="2">
-                        {#if row.kind === "other"}
+                        {#if row.secret}
+                            {@const shown = revealed.has(row.key)}
+                            <div class="flex items-center gap-1">
+                                <input class="input input-ghost input-xs flex-1 min-w-0 font-mono p-0"
+                                    type={shown ? "text" : "password"} autocomplete="off"
+                                    placeholder="Not set on this machine" aria-label="Secret value"
+                                    value={secretValues[row.key] ?? ""}
+                                    onchange={(e) => saveSecret(row.key, (e.target as HTMLInputElement).value)} />
+                                <button class="btn btn-ghost btn-xs btn-square opacity-60 hover:opacity-100 tooltip tooltip-top"
+                                    data-tip={shown ? "Hide" : "Show"} aria-label={shown ? "Hide value" : "Show value"}
+                                    onclick={() => {
+                                        const s = new Set(revealed);
+                                        if (shown) s.delete(row.key); else s.add(row.key);
+                                        revealed = s;
+                                    }}>
+                                    {#if shown}<EyeOffIcon size={14} />{:else}<EyeIcon size={14} />{/if}
+                                </button>
+                                {@render lockButton(i, row)}
+                            </div>
+                        {:else if row.kind === "other"}
                             <span class="font-mono text-xs opacity-50 tooltip tooltip-top" data-tip="null or an object without &quot;value&quot;">
                                 {row.value} (ignored by Beep)
                             </span>
@@ -111,6 +194,7 @@
                                         <option value={k}>{k}</option>
                                     {/each}
                                 </select>
+                                {@render lockButton(i, row)}
                             </div>
                         {/if}
                     </td>

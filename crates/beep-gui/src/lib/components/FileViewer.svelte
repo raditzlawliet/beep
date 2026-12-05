@@ -84,7 +84,7 @@
     {/if}
     {#if kind && beepView === "file"}
         <div class="flex-1 min-h-0 overflow-auto">
-            <VarsFileTable {content}
+            <VarsFileTable {content} secretFile={kind === "env" ? filePath : undefined}
                 onchange={(v) => onContentChange?.(v)}
                 onShowCode={() => onBeepViewChange?.("code")} />
         </div>
