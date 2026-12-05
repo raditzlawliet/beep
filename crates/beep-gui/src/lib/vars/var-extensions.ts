@@ -202,12 +202,33 @@ function scopeChip(e: VarEntry, cls: string): HTMLElement {
 
 const MASK = "••••••";
 
-/** `text` with every secret value replaced by the mask (resolved previews may embed them). */
+/** `text` with every secret value (any scope, not only winners: nested / self-ref resolution
+ *  may use an overridden one) replaced by the mask. Ranges are merged first, so overlapping
+ *  secrets never leave part of one visible. */
 function maskSecrets(text: string): string {
-  for (const e of varIndex.all()) {
-    if (e.secret && e.value) text = text.split(e.value).join(MASK);
+  const values = new Set<string>();
+  for (const w of varIndex.all()) {
+    for (const e of varIndex.lookup(w.key)) if (e.secret && e.value) values.add(e.value);
   }
-  return text;
+  const ranges: [number, number][] = [];
+  for (const v of values) {
+    for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + 1)) ranges.push([i, i + v.length]);
+  }
+  if (ranges.length === 0) return text;
+  ranges.sort((a, b) => a[0] - b[0]);
+  let out = "";
+  let pos = 0;
+  let [start, end] = ranges[0];
+  for (const [s, e] of ranges.slice(1)) {
+    if (s < end) {
+      end = Math.max(end, e); // overlap: one masked span
+      continue;
+    }
+    out += text.slice(pos, start) + MASK;
+    pos = end;
+    [start, end] = [s, e];
+  }
+  return out + text.slice(pos, start) + MASK + text.slice(end);
 }
 
 /** Value input + copy button. `onCommit` is set when the value is editable. `secret` masks the input. */
@@ -333,9 +354,12 @@ function hoverView(inner: string, placeholder: string): TooltipView {
   // Final value with nested vars resolved (static scopes + client.vars, no scripts).
   const resolved = el("div", "cm-var-hover-resolved");
   dom.append(resolved);
+  const version = varIndex.version;
   varIndex
     .preview(placeholder)
     .then((v) => {
+      // index changed meanwhile: the mask list may not match this result
+      if (varIndex.version !== version) return;
       if (v !== placeholder && v !== winner.value) resolved.textContent = `= ${maskSecrets(v)}`;
     })
     .catch(() => {});

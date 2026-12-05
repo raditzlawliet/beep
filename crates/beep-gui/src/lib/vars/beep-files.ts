@@ -54,8 +54,9 @@ function valueRow(key: string, v: Value, kind: VarKind): VarsRow {
   return { key, value: kind === "object" ? JSON.stringify(v) : String(v), enabled: true, description: "", kind };
 }
 
-/** Rows of a vars/env JSON object, or an error message. */
-export function parseVarsJson(text: string): VarsRow[] | string {
+/** Rows of a vars/env JSON object, or an error message. `secrets`: env file (SPEC 8.9.1), else
+ *  `secret` is an ordinary extra field and `value` is kept. */
+export function parseVarsJson(text: string, secrets = false): VarsRow[] | string {
   if (text.trim() === "") return [];
   let obj: unknown;
   try {
@@ -70,7 +71,7 @@ export function parseVarsJson(text: string): VarsRow[] | string {
   return Object.entries(obj as Record<string, unknown>).map(([key, v]): VarsRow => {
     // bare object = long form (needs `value`); bare array = object value
     const isLong = typeof v === "object" && v !== null && !Array.isArray(v);
-    if (isLong && (v as Record<string, unknown>).secret === true) {
+    if (secrets && isLong && (v as Record<string, unknown>).secret === true) {
       // a `value` next to `secret: true` is ignored (and dropped on write)
       const { value: _v, secret: _s, enabled, description, ...extra } = v as Record<string, unknown>;
       return {

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -23,6 +24,7 @@ enum Backend {
     /// Encrypted file; `true` = machine-id key (weak).
     Store(FileStore, bool),
     /// No key source: reads find nothing, writes fail.
+    #[cfg_attr(test, allow(dead_code))]
     None(String),
 }
 
@@ -41,8 +43,12 @@ fn open_backend() -> Backend {
 #[cfg(not(test))]
 fn open_backend() -> Backend {
     let Some(dir) = data_dir() else { return Backend::None("no data folder".into()) };
-    match master_key() {
+    // Locked: two first-run processes must not each create a different key.
+    match with_lock(&dir, master_key) {
         Ok(k) => Backend::Store(FileStore::new(dir.join("secrets.json"), &k), false),
+        // A keychain store exists: a keychain error (locked, dbus down) must not switch stores.
+        // shortcut: retried on next app start only (backend is chosen once per process).
+        Err(e) if dir.join("secrets.json").exists() => Backend::None(format!("OS secret store unavailable: {e}")),
         // Own file: values under two keys never mix.
         Err(e) => match machine_key() {
             Some(k) => Backend::Store(FileStore::new(dir.join("secrets.machine.json"), &k), true),
@@ -89,6 +95,19 @@ fn machine_key() -> Option<Vec<u8>> {
     hex_decode(id.trim()).filter(|k| k.len() == 16)
 }
 
+/// Run `f` holding the cross-process lock `<dir>/secrets.lock` (GUI and CLI share the store).
+fn with_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("Cannot create '{}': {e}", dir.display()))?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true) // Windows LockFileEx needs write (append is not enough)
+        .truncate(false)
+        .open(dir.join("secrets.lock"))
+        .map_err(|e| format!("Cannot open secret store lock: {e}"))?;
+    lock.lock().map_err(|e| format!("Cannot lock secret store: {e}"))?;
+    f() // unlocked when `lock` drops
+}
+
 /// True when secrets use the machine-id key (or no store at all).
 pub fn is_weak() -> bool {
     matches!(backend(), Backend::Store(_, true) | Backend::None(_))
@@ -126,33 +145,41 @@ pub fn set(file: &Path, key: &str, value: &str) -> Result<(), String> {
     }
 }
 
-/// Remove stored values of `keys` in env file `file` (one write); missing is fine.
-pub fn delete(file: &Path, keys: &[String]) -> Result<(), String> {
+/// Remove every stored value of env file `file` (one write, by account prefix, so a broken
+/// file still gets cleaned); none stored is fine.
+pub fn delete_file(file: &Path) -> Result<(), String> {
     match backend() {
-        Backend::Store(f, _) => f.update(|m| {
-            let before = m.len();
-            for k in keys {
-                m.remove(&account(file, k));
-            }
-            m.len() != before
-        }),
+        Backend::Store(f, _) => {
+            let prefix = account(file, "");
+            f.update(|m| {
+                let before = m.len();
+                m.retain(|acc, _| !acc.starts_with(&prefix));
+                m.len() != before
+            })
+        }
         Backend::None(_) => Ok(()),
     }
 }
 
-/// Move stored values `(from file, to file, key)` in one write (env rename). Not stored = skipped.
-pub fn rename(moves: &[(PathBuf, PathBuf, String)]) -> Result<(), String> {
+/// Move every stored value of each `(from file, to file)` in one write (env rename).
+pub fn rename_files(moves: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     match backend() {
-        Backend::Store(f, _) => f.update(|m| {
-            let mut changed = false;
-            for (from, to, k) in moves {
-                if let Some(v) = m.remove(&account(from, k)) {
-                    m.insert(account(to, k), v);
-                    changed = true;
+        Backend::Store(f, _) => {
+            let prefixes: Vec<(String, String)> = moves.iter().map(|(a, b)| (account(a, ""), account(b, ""))).collect();
+            f.update(|m| {
+                let mut changed = false;
+                for (from, to) in &prefixes {
+                    let keys: Vec<String> = m.keys().filter(|acc| acc.starts_with(from)).cloned().collect();
+                    for acc in keys {
+                        if let Some(v) = m.remove(&acc) {
+                            m.insert(format!("{to}{}", &acc[from.len()..]), v);
+                            changed = true;
+                        }
+                    }
                 }
-            }
-            changed
-        }),
+                changed
+            })
+        }
         Backend::None(_) => Ok(()),
     }
 }
@@ -196,26 +223,31 @@ impl FileStore {
         String::from_utf8(plain).map(Some).map_err(|e| e.to_string())
     }
 
-    /// Locked read-modify-write; `edit` returns false when nothing changed (no write).
-    /// Atomic write, owner-only on Unix.
+    /// Read-modify-write under the in-process and the cross-process lock; `edit` returns false
+    /// when nothing changed (no write). Atomic write, owner-only on Unix from creation.
     fn update(&self, edit: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> Result<(), String> {
         let _g = self.lock.lock().map_err(|e| e.to_string())?;
-        let mut map = self.read()?;
-        if !edit(&mut map) {
-            return Ok(());
-        }
-        let err = |e: std::io::Error| format!("Cannot write '{}': {e}", self.path.display());
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(err)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?).map_err(err)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(err)?;
-        }
-        fs::rename(&tmp, &self.path).map_err(err)
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        with_lock(dir, || {
+            let mut map = self.read()?;
+            if !edit(&mut map) {
+                return Ok(());
+            }
+            let err = |e: std::io::Error| format!("Cannot write '{}': {e}", self.path.display());
+            let text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+            let tmp = self.path.with_extension("json.tmp");
+            // A leftover tmp may have looser permissions: recreate it (safe, we hold the lock).
+            let _ = fs::remove_file(&tmp);
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp).and_then(|mut f| f.write_all(text.as_bytes())).map_err(err)?;
+            fs::rename(&tmp, &self.path).map_err(err)
+        })
     }
 }
 
@@ -238,17 +270,15 @@ mod tests {
     fn test_get_set_rename_delete() {
         let dir = std::env::temp_dir().join(format!("beep-secrets-api-{}", std::process::id()));
         let (a, b) = (dir.join("env.a.json"), dir.join("env.b.json"));
-        let keys = vec!["k".to_string(), "k2".to_string()];
         assert_eq!(get(&a, "k").unwrap(), None);
         set(&a, "k", "v").unwrap();
         set(&a, "k2", "v2").unwrap();
         assert_eq!(get(&a, "k").unwrap().as_deref(), Some("v"));
-        let moves: Vec<_> = keys.iter().map(|k| (a.clone(), b.clone(), k.clone())).collect();
-        rename(&moves).unwrap();
+        rename_files(&[(a.clone(), b.clone())]).unwrap();
         assert_eq!(get(&a, "k").unwrap(), None);
         assert_eq!(get(&b, "k").unwrap().as_deref(), Some("v"));
         assert_eq!(get(&b, "k2").unwrap().as_deref(), Some("v2"));
-        delete(&b, &keys).unwrap();
+        delete_file(&b).unwrap();
         assert_eq!(get(&b, "k").unwrap(), None);
         assert_eq!(get(&b, "k2").unwrap(), None);
     }

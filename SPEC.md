@@ -778,7 +778,8 @@ Authorization: Bearer {{token}}
   - macOS: Keychain
   - Linux: Secret Service (GNOME Keyring, KWallet). Without it: the key comes from `/etc/machine-id` and values go to `secrets.machine.json`. Weaker: anyone with access to this machine can decrypt it.
 - A secret with no stored value is unknown (left as `{{password}}`).
-- A `value` next to `"secret": true` is ignored.
+- A `value` next to `"secret": true` is ignored, but it stays in the file (Beep never writes one; the GUI table drops it on its next save). Remove it before committing.
+- An unset secret hides the same key from a higher env file (it stays unknown).
 - `enabled: false` still skips it.
 - `env.vars.set` on a secret key stores the value as a secret.
 - Renaming an environment moves its secrets; deleting an env file deletes them. Moving the project folder loses them (they are tied to the env file path).

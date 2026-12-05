@@ -21,25 +21,34 @@
     // Secret values by key (from the store, never from the file) + keys shown in clear.
     let secretValues = $state<Record<string, string>>({});
     let revealed = $state<Set<string>>(new Set());
+    // Store values read for this file: turning secret off needs them (else it would write "").
+    let secretsLoaded = $state(false);
     let _secretSeq = 0;
 
     async function loadSecrets(list: VarsRow[]) {
         const seq = ++_secretSeq;
+        secretsLoaded = false;
         if (!secretFile) return;
         const keys = list.filter((r) => r.secret).map((r) => r.key);
         try {
             const values = await environment.getSecrets(secretFile, keys);
-            if (seq === _secretSeq) secretValues = values;
+            if (seq === _secretSeq) {
+                secretValues = values;
+                secretsLoaded = true;
+            }
         } catch (e) {
             showToast("Secret store", String(e));
         }
     }
 
-    async function saveSecret(key: string, value: string): Promise<boolean> {
-        if (!secretFile || !key.trim()) return false;
+    async function saveSecret(rawKey: string, value: string): Promise<boolean> {
+        const key = rawKey.trim(); // the file key is written trimmed
+        if (!secretFile || !key) return false;
         try {
             await environment.setSecret(secretFile, key, value);
+            _secretSeq++; // a load started before this save must not overwrite it
             secretValues[key] = value;
+            secretsLoaded = true;
             return true;
         } catch (e) {
             showToast("Secret not saved", String(e));
@@ -50,11 +59,14 @@
     /** On: value moves to the store, the file keeps only the flag. Off: value back into the file. */
     async function toggleSecret(idx: number) {
         const r = rows[idx];
+        const file = secretFile;
         if (r.secret) {
-            updateRow(idx, { secret: false, kind: "string", value: secretValues[r.key] ?? "" });
+            if (!secretsLoaded) return showToast("Secret", "Stored value not loaded yet");
+            updateRow(idx, { secret: false, kind: "string", value: secretValues[r.key.trim()] ?? "" });
         } else if (r.key.trim() === "") {
             showToast("Secret", "Set a key first");
-        } else if (await saveSecret(r.key, r.value)) {
+        } else if ((await saveSecret(r.key, r.value)) && rows[idx] === r && secretFile === file) {
+            // row unchanged while saving (not edited / removed / other file)
             updateRow(idx, { secret: true, kind: "string", value: "" });
         }
     }
@@ -63,11 +75,17 @@
     let error = $state<string | null>(null);
     // Last text we parsed or wrote - skip re-parsing our own edits.
     let _last: string | null = null;
+    let _lastFile: string | undefined;
 
     $effect(() => {
-        if (content === _last) return;
+        if (content === _last && secretFile === _lastFile) return;
+        if (secretFile !== _lastFile) {
+            secretValues = {};
+            revealed = new Set();
+        }
         _last = content;
-        const parsed = parseVarsJson(content);
+        _lastFile = secretFile;
+        const parsed = parseVarsJson(content, !!secretFile);
         if (typeof parsed === "string") {
             error = parsed;
         } else {

@@ -140,11 +140,16 @@ pub fn delete_env(
         return Err("Not a file of this environment".into());
     }
     let _guard = ENV_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut stuck = Vec::new();
     for f in &targets {
-        let keys = secret_keys(f);
         fs::remove_file(f).map_err(|e| format!("Cannot delete '{}': {e}", f.display()))?;
-        // Best effort: a leftover store entry is harmless, the file is gone.
-        let _ = secrets::delete(f, &keys);
+        // File first: a failed purge leaves an unreadable orphan entry, never a file without its values.
+        if let Err(e) = secrets::delete_file(f) {
+            stuck.push(format!("'{}' ({e})", f.display()));
+        }
+    }
+    if !stuck.is_empty() {
+        return Err(format!("Deleted, but stored secrets were not removed for {}", stuck.join(", ")));
     }
     Ok(targets)
 }
@@ -177,12 +182,8 @@ pub fn rename_env(
     if let Some((_, dst)) = pairs.iter().find(|p| is_conflict(p)) {
         return Err(format!("Environment '{to}' already exists ('{}')", dst.display()));
     }
-    // Secrets move first, in one store write; the rollback below moves them back.
-    let moves: Vec<(PathBuf, PathBuf, String)> = pairs
-        .iter()
-        .flat_map(|(src, dst)| secret_keys(src).into_iter().map(|k| (src.clone(), dst.clone(), k)))
-        .collect();
-    secrets::rename(&moves).map_err(|e| format!("Cannot move secrets: {e}"))?;
+    // Secrets move first, in one store write (by file, not parsed keys); the rollback moves them back.
+    secrets::rename_files(&pairs).map_err(|e| format!("Cannot move secrets: {e}"))?;
     let mut done = 0;
     let mut failure = None;
     for (src, dst) in &pairs {
@@ -206,8 +207,8 @@ pub fn rename_env(
         .filter(|(src, dst)| fs::rename(dst, src).is_err())
         .map(|(src, dst)| format!("'{}' (was '{}')", dst.display(), src.display()))
         .collect();
-    let back: Vec<_> = moves.into_iter().map(|(src, dst, k)| (dst, src, k)).collect();
-    if let Err(e) = secrets::rename(&back) {
+    let back: Vec<_> = pairs.iter().map(|(src, dst)| (dst.clone(), src.clone())).collect();
+    if let Err(e) = secrets::rename_files(&back) {
         stuck.push(format!("secrets ({e})"));
     }
     if stuck.is_empty() {
@@ -364,13 +365,6 @@ fn is_secret(entry: &serde_json::Value) -> bool {
     entry.get(SECRET_FIELD) == Some(&serde_json::Value::Bool(true))
 }
 
-/// Keys marked secret in an env file (unreadable file = none).
-fn secret_keys(path: &Path) -> Vec<String> {
-    read_json_map(path)
-        .map(|m| m.into_iter().filter(|(_, v)| is_secret(v)).map(|(k, _)| k).collect())
-        .unwrap_or_default()
-}
-
 /// Folders to read, shallowest first.
 fn cascade_dirs(file_dir: &Path, project_root: Option<&Path>) -> Vec<PathBuf> {
     let Some(root) = project_root.filter(|r| file_dir.starts_with(r)) else {
@@ -458,7 +452,13 @@ fn load_vars_file(path: &Path, scope: VarScope, out: &mut Vec<VarSource>) -> Res
             }
             other => value_text(other),
         };
-        let Some(text) = text else { continue };
+        let Some(text) = text else {
+            // An unset secret hides the same key from a higher env file: unknown, as declared.
+            if secret {
+                out.retain(|v| v.key != key);
+            }
+            continue;
+        };
         out.push(VarSource {
             key,
             scope,
@@ -807,6 +807,10 @@ mod tests {
         // `secret` in collection vars is not a secret.
         write(&root.join(".beep/vars.json"), r#"{"v": {"secret": true, "value": "plain"}}"#);
         assert_eq!(load_folder_vars(&root, Some(&root)).unwrap().get("v"), Some("plain"));
+        // Unset secret in a deeper file shadows the root value.
+        write(&root.join("a/.beep/env.dev.json"), r#"{"host": {"secret": true}}"#);
+        assert_eq!(load_env_vars(&root.join("a"), Some(&root), Some("dev")).unwrap().get("host"), None);
+        let _ = fs::remove_dir_all(root.join("a"));
         // Rename moves the stored value.
         rename_env(&root, Some(&root), Some("dev"), "qa").unwrap();
         let qa = load_env_vars(&root, Some(&root), Some("qa")).unwrap();
