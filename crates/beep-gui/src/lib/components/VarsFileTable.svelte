@@ -107,11 +107,12 @@
 
 {#snippet lockButton(i: number, row: VarsRow)}
     {#if secretFile}
-        <button class="btn btn-ghost btn-xs btn-square shrink-0 tooltip tooltip-top tooltip-end {row.secret ? 'text-warning' : 'opacity-40 hover:opacity-100'}"
-            data-tip={row.secret ? "Secret: stored on this machine, not in the file. Click to store in the file" : "Make secret: store the value on this machine, not in the file"}
+        {@const tip = row.secret ? "Secret: stored on this machine, click to change store in the file" : "Make secret: store on this machine"}
+        <button class="btn btn-ghost btn-xs shrink-0 tooltip {i === 0 ? 'tooltip-bottom' : 'tooltip-top'} {row.secret ? 'text-warning' : 'opacity-50 hover:opacity-100'}"
             aria-label={row.secret ? "Turn off secret" : "Make secret"} aria-pressed={row.secret}
             onclick={() => toggleSecret(i)}>
-            {#if row.secret}<LockIcon size={14} />{:else}<LockOpenIcon size={14} />{/if}
+            {#if row.secret}<LockIcon class="w-3 h-3" />{:else}<LockOpenIcon class="w-3 h-3" />{/if}
+            <div class="tooltip-content text-xs">{tip}</div>
         </button>
     {/if}
 {/snippet}
@@ -154,23 +155,24 @@
                             placeholder="Key" value={row.key} readonly={row.secret}
                             oninput={(e) => updateRow(i, { key: (e.target as HTMLInputElement).value })} />
                     </td>
-                    <td colspan="2">
+                    <td colspan="2" class="pr-0">
                         {#if row.secret}
                             {@const shown = revealed.has(row.key)}
-                            <div class="flex items-center gap-1">
+                            <div class="flex items-center">
                                 <input class="input input-ghost input-xs flex-1 min-w-0 font-mono p-0"
                                     type={shown ? "text" : "password"} autocomplete="off"
                                     placeholder="Not set on this machine" aria-label="Secret value"
                                     value={secretValues[row.key] ?? ""}
                                     onchange={(e) => saveSecret(row.key, (e.target as HTMLInputElement).value)} />
-                                <button class="btn btn-ghost btn-xs btn-square opacity-60 hover:opacity-100 tooltip tooltip-top"
-                                    data-tip={shown ? "Hide" : "Show"} aria-label={shown ? "Hide value" : "Show value"}
+                                <button class="btn btn-ghost btn-xs shrink-0 opacity-0 group-hover:opacity-100 tooltip {i === 0 ? 'tooltip-bottom' : 'tooltip-top'}"
+                                    aria-label={shown ? "Hide value" : "Show value"}
                                     onclick={() => {
                                         const s = new Set(revealed);
                                         if (shown) s.delete(row.key); else s.add(row.key);
                                         revealed = s;
                                     }}>
-                                    {#if shown}<EyeOffIcon size={14} />{:else}<EyeIcon size={14} />{/if}
+                                    {#if shown}<EyeOffIcon class="w-3 h-3" />{:else}<EyeIcon class="w-3 h-3" />{/if}
+                                    <div class="tooltip-content text-xs">{shown ? "Hide value" : "Show value"}</div>
                                 </button>
                                 {@render lockButton(i, row)}
                             </div>
@@ -180,7 +182,7 @@
                             </span>
                         {:else}
                             {@const invalid = typedValue(row) === null}
-                            <div class="flex items-center gap-1">
+                            <div class="flex items-center">
                                 <div class="flex-1 min-w-0" class:tooltip={invalid} class:tooltip-top={invalid}
                                     data-tip={invalid ? `Not a valid ${row.kind} - saved as string until valid` : undefined}>
                                     <VarInput class="input input-ghost input-xs w-full font-mono p-0 {invalid ? 'underline decoration-wavy decoration-error' : ''}"

@@ -1,10 +1,11 @@
 //! Secret env var values, kept outside the project.
 //!
-//! An env entry `"key": { "secret": true }` holds no value in the file. The value lives in the
-//! OS secret store (Windows Credential Manager, macOS Keychain, Linux Secret Service), one entry
-//! per env file + key. Without an OS store (Linux without Secret Service) values go to
-//! `<data dir>/beep/secrets.json`, AES-128-GCM encrypted with a key from `/etc/machine-id`
-//! (weak: anyone with access to this machine can decrypt).
+//! An env entry `"key": { "secret": true }` holds no value in the file. Values live in one
+//! encrypted file `<data dir>/beep/secrets.json` (AES-128-GCM), keyed by env file + key. The
+//! encryption key is one random entry in the OS secret store (Windows Credential Manager, macOS
+//! Keychain, Linux Secret Service), so values have no OS size limit and the OS asks once.
+//! Without an OS store (Linux without Secret Service) the key comes from `/etc/machine-id` and
+//! values go to `secrets.machine.json` (weak: anyone with access to this machine can decrypt).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,17 +15,15 @@ use std::sync::{Mutex, OnceLock};
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
 use aes_gcm::{Aes128Gcm, Key, Nonce};
 
+#[cfg(not(test))]
 const SERVICE: &str = "beep";
 const NONCE_LEN: usize = 12;
 
 enum Backend {
-    #[cfg(not(test))]
-    Keyring,
-    File(FileStore),
-    /// Neither store works: reads find nothing, writes fail.
+    /// Encrypted file; `true` = machine-id key (weak).
+    Store(FileStore, bool),
+    /// No key source: reads find nothing, writes fail.
     None(String),
-    #[cfg(test)]
-    Memory(Mutex<BTreeMap<String, String>>),
 }
 
 static BACKEND: OnceLock<Backend> = OnceLock::new();
@@ -35,25 +34,64 @@ fn backend() -> &'static Backend {
 
 #[cfg(test)]
 fn open_backend() -> Backend {
-    Backend::Memory(Mutex::new(BTreeMap::new()))
+    let dir = std::env::temp_dir().join(format!("beep-secrets-test-{}", std::process::id()));
+    Backend::Store(FileStore::new(dir.join("secrets.json"), &[1u8; 16]), false)
 }
 
 #[cfg(not(test))]
 fn open_backend() -> Backend {
-    // NoEntry = the store answers; any other error = no usable OS store.
-    let probe = keyring::Entry::new(SERVICE, "__beep_probe__").and_then(|e| e.get_password());
-    if matches!(probe, Ok(_) | Err(keyring::Error::NoEntry)) {
-        return Backend::Keyring;
-    }
-    match FileStore::open_default() {
-        Ok(f) => Backend::File(f),
-        Err(e) => Backend::None(e),
+    let Some(dir) = data_dir() else { return Backend::None("no data folder".into()) };
+    match master_key() {
+        Ok(k) => Backend::Store(FileStore::new(dir.join("secrets.json"), &k), false),
+        // Own file: values under two keys never mix.
+        Err(e) => match machine_key() {
+            Some(k) => Backend::Store(FileStore::new(dir.join("secrets.machine.json"), &k), true),
+            None => Backend::None(format!("no OS secret store ({e}) and no machine-id")),
+        },
     }
 }
 
-/// True when secrets fall back to the machine-id encrypted file (or no store at all).
+/// `<data dir>/beep`: %APPDATA%, ~/Library/Application Support, $XDG_DATA_HOME or ~/.local/share.
+#[cfg(not(test))]
+fn data_dir() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        env("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library/Application Support"))
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))
+    };
+    base.map(|b| b.join(SERVICE))
+}
+
+/// The file key from the OS store, created on first use.
+#[cfg(not(test))]
+fn master_key() -> Result<Vec<u8>, String> {
+    let entry = keyring::Entry::new(SERVICE, "master-key").map_err(|e| e.to_string())?;
+    let hex = match entry.get_password() {
+        Ok(h) => h,
+        Err(keyring::Error::NoEntry) => {
+            entry
+                .set_password(&hex_encode(&Aes128Gcm::generate_key(&mut OsRng)))
+                .map_err(|e| e.to_string())?;
+            // Read back: two first-run instances both end up with the last key set.
+            entry.get_password().map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    hex_decode(&hex).filter(|k| k.len() == 16).ok_or_else(|| "bad master key".into())
+}
+
+#[cfg(not(test))]
+fn machine_key() -> Option<Vec<u8>> {
+    let id = ["/etc/machine-id", "/var/lib/dbus/machine-id"].iter().find_map(|p| fs::read_to_string(p).ok())?;
+    hex_decode(id.trim()).filter(|k| k.len() == 16)
+}
+
+/// True when secrets use the machine-id key (or no store at all).
 pub fn is_weak() -> bool {
-    matches!(backend(), Backend::File(_) | Backend::None(_))
+    matches!(backend(), Backend::Store(_, true) | Backend::None(_))
 }
 
 /// Store account of `key` in env file `file`: canonical folder + file name, so the same file
@@ -69,67 +107,57 @@ fn account(file: &Path, key: &str) -> String {
 
 /// Stored value of `key` in env file `file`; Ok(None) when not set.
 pub fn get(file: &Path, key: &str) -> Result<Option<String>, String> {
-    let acc = account(file, key);
     match backend() {
-        #[cfg(not(test))]
-        Backend::Keyring => match keyring::Entry::new(SERVICE, &acc).and_then(|e| e.get_password()) {
-            Ok(v) => Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("Secret store: {e}")),
-        },
-        Backend::File(f) => f.get(&acc),
+        Backend::Store(f, _) => f.get(&account(file, key)),
         Backend::None(_) => Ok(None),
-        #[cfg(test)]
-        Backend::Memory(m) => Ok(m.lock().map_err(|e| e.to_string())?.get(&acc).cloned()),
     }
 }
 
 pub fn set(file: &Path, key: &str, value: &str) -> Result<(), String> {
-    let acc = account(file, key);
     match backend() {
-        #[cfg(not(test))]
-        Backend::Keyring => keyring::Entry::new(SERVICE, &acc)
-            .and_then(|e| e.set_password(value))
-            .map_err(|e| format!("Secret store: {e}")),
-        Backend::File(f) => f.set(&acc, Some(value)),
+        Backend::Store(f, _) => {
+            let sealed = f.seal(value)?;
+            f.update(|m| {
+                m.insert(account(file, key), sealed);
+                true
+            })
+        }
         Backend::None(e) => Err(format!("No secret store: {e}")),
-        #[cfg(test)]
-        Backend::Memory(m) => {
-            m.lock().map_err(|e| e.to_string())?.insert(acc, value.to_string());
-            Ok(())
-        }
     }
 }
 
-/// Remove a stored value; missing is fine.
-pub fn delete(file: &Path, key: &str) -> Result<(), String> {
-    let acc = account(file, key);
+/// Remove stored values of `keys` in env file `file` (one write); missing is fine.
+pub fn delete(file: &Path, keys: &[String]) -> Result<(), String> {
     match backend() {
-        #[cfg(not(test))]
-        Backend::Keyring => match keyring::Entry::new(SERVICE, &acc).and_then(|e| e.delete_credential()) {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(format!("Secret store: {e}")),
-        },
-        Backend::File(f) => f.set(&acc, None),
+        Backend::Store(f, _) => f.update(|m| {
+            let before = m.len();
+            for k in keys {
+                m.remove(&account(file, k));
+            }
+            m.len() != before
+        }),
         Backend::None(_) => Ok(()),
-        #[cfg(test)]
-        Backend::Memory(m) => {
-            m.lock().map_err(|e| e.to_string())?.remove(&acc);
-            Ok(())
-        }
     }
 }
 
-/// Move a stored value from one env file to another (env rename). Nothing stored = no-op.
-pub fn rename(from: &Path, to: &Path, key: &str) -> Result<(), String> {
-    if let Some(v) = get(from, key)? {
-        set(to, key, &v)?;
-        delete(from, key)?;
+/// Move stored values `(from file, to file, key)` in one write (env rename). Not stored = skipped.
+pub fn rename(moves: &[(PathBuf, PathBuf, String)]) -> Result<(), String> {
+    match backend() {
+        Backend::Store(f, _) => f.update(|m| {
+            let mut changed = false;
+            for (from, to, k) in moves {
+                if let Some(v) = m.remove(&account(from, k)) {
+                    m.insert(account(to, k), v);
+                    changed = true;
+                }
+            }
+            changed
+        }),
+        Backend::None(_) => Ok(()),
     }
-    Ok(())
 }
 
-/// Encrypted fallback file: `{ account: hex(nonce + ciphertext) }`.
+/// Encrypted file: `{ account: hex(nonce + ciphertext) }`.
 struct FileStore {
     path: PathBuf,
     cipher: Aes128Gcm,
@@ -137,22 +165,6 @@ struct FileStore {
 }
 
 impl FileStore {
-    #[cfg_attr(test, allow(dead_code))]
-    fn open_default() -> Result<Self, String> {
-        let id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-            .iter()
-            .find_map(|p| fs::read_to_string(p).ok())
-            .ok_or("no OS secret store and no machine-id")?;
-        let key = hex_decode(id.trim())
-            .filter(|k| k.len() == 16)
-            .ok_or("machine-id is not 32 hex chars")?;
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .ok_or("no data folder (HOME not set)")?;
-        Ok(Self::new(base.join(SERVICE).join("secrets.json"), &key))
-    }
-
     fn new(path: PathBuf, key: &[u8]) -> Self {
         Self { path, cipher: Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(key)), lock: Mutex::new(()) }
     }
@@ -165,6 +177,13 @@ impl FileStore {
         }
     }
 
+    fn seal(&self, value: &str) -> Result<String, String> {
+        let nonce = Aes128Gcm::generate_nonce(&mut OsRng);
+        let mut raw = nonce.to_vec();
+        raw.extend(self.cipher.encrypt(&nonce, value.as_bytes()).map_err(|e| e.to_string())?);
+        Ok(hex_encode(&raw))
+    }
+
     fn get(&self, acc: &str) -> Result<Option<String>, String> {
         let _g = self.lock.lock().map_err(|e| e.to_string())?;
         let Some(hex) = self.read()?.remove(acc) else { return Ok(None) };
@@ -173,26 +192,17 @@ impl FileStore {
         let plain = self
             .cipher
             .decrypt(Nonce::from_slice(nonce), data)
-            .map_err(|_| "Cannot decrypt secret (machine-id changed?)")?;
+            .map_err(|_| "Cannot decrypt secret (store key changed?)")?;
         String::from_utf8(plain).map(Some).map_err(|e| e.to_string())
     }
 
-    /// Set (`Some`) or remove (`None`) one entry. Atomic write, owner-only on Unix.
-    fn set(&self, acc: &str, value: Option<&str>) -> Result<(), String> {
+    /// Locked read-modify-write; `edit` returns false when nothing changed (no write).
+    /// Atomic write, owner-only on Unix.
+    fn update(&self, edit: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> Result<(), String> {
         let _g = self.lock.lock().map_err(|e| e.to_string())?;
         let mut map = self.read()?;
-        match value {
-            Some(v) => {
-                let nonce = Aes128Gcm::generate_nonce(&mut OsRng);
-                let mut raw = nonce.to_vec();
-                raw.extend(self.cipher.encrypt(&nonce, v.as_bytes()).map_err(|e| e.to_string())?);
-                map.insert(acc.to_string(), hex_encode(&raw));
-            }
-            None => {
-                if map.remove(acc).is_none() {
-                    return Ok(());
-                }
-            }
+        if !edit(&mut map) {
+            return Ok(());
         }
         let err = |e: std::io::Error| format!("Cannot write '{}': {e}", self.path.display());
         if let Some(dir) = self.path.parent() {
@@ -225,17 +235,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_memory_get_set_rename_delete() {
-        let dir = std::env::temp_dir().join(format!("beep-secrets-{}", std::process::id()));
+    fn test_get_set_rename_delete() {
+        let dir = std::env::temp_dir().join(format!("beep-secrets-api-{}", std::process::id()));
         let (a, b) = (dir.join("env.a.json"), dir.join("env.b.json"));
+        let keys = vec!["k".to_string(), "k2".to_string()];
         assert_eq!(get(&a, "k").unwrap(), None);
         set(&a, "k", "v").unwrap();
+        set(&a, "k2", "v2").unwrap();
         assert_eq!(get(&a, "k").unwrap().as_deref(), Some("v"));
-        rename(&a, &b, "k").unwrap();
+        let moves: Vec<_> = keys.iter().map(|k| (a.clone(), b.clone(), k.clone())).collect();
+        rename(&moves).unwrap();
         assert_eq!(get(&a, "k").unwrap(), None);
         assert_eq!(get(&b, "k").unwrap().as_deref(), Some("v"));
-        delete(&b, "k").unwrap();
+        assert_eq!(get(&b, "k2").unwrap().as_deref(), Some("v2"));
+        delete(&b, &keys).unwrap();
         assert_eq!(get(&b, "k").unwrap(), None);
+        assert_eq!(get(&b, "k2").unwrap(), None);
     }
 
     #[test]
@@ -243,13 +258,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("beep-secrets-file-{}", std::process::id()));
         let path = dir.join("secrets.json");
         let store = FileStore::new(path.clone(), &[7u8; 16]);
-        store.set("f#k", Some("hunter2")).unwrap();
+        let sealed = store.seal("hunter2").unwrap();
+        store.update(|m| m.insert("f#k".into(), sealed).is_none()).unwrap();
         assert_eq!(store.get("f#k").unwrap().as_deref(), Some("hunter2"));
         assert!(!fs::read_to_string(&path).unwrap().contains("hunter2"));
         // Other key cannot decrypt.
         assert!(FileStore::new(path.clone(), &[8u8; 16]).get("f#k").is_err());
-        store.set("f#k", None).unwrap();
-        assert_eq!(store.get("f#k").unwrap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

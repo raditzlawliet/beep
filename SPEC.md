@@ -772,10 +772,11 @@ Authorization: Bearer {{token}}
 ```
 
 - Mark an env var secret with the long form `"secret": true`. The file holds the flag, never the value, so it is safe to commit. Each user sets their own value.
-- The value is stored per user, per env file + key, outside the project:
+- The value is stored per user, per env file + key, outside the project, in one file `<data dir>/beep/secrets.json` (AES-128-GCM encrypted). Data dir: Windows `%APPDATA%`, macOS `~/Library/Application Support`, Linux `$XDG_DATA_HOME` (else `~/.local/share`).
+- The encryption key is one random entry `beep` / `master-key` in the OS secret store, created on first use:
   - Windows: Credential Manager
   - macOS: Keychain
-  - Linux: Secret Service (GNOME Keyring, KWallet). Without it: `$XDG_DATA_HOME/beep/secrets.json` (else `~/.local/share/beep/secrets.json`), AES-128-GCM encrypted with a key from `/etc/machine-id`. Weaker: anyone with access to this machine can decrypt it.
+  - Linux: Secret Service (GNOME Keyring, KWallet). Without it: the key comes from `/etc/machine-id` and values go to `secrets.machine.json`. Weaker: anyone with access to this machine can decrypt it.
 - A secret with no stored value is unknown (left as `{{password}}`).
 - A `value` next to `"secret": true` is ignored.
 - `enabled: false` still skips it.

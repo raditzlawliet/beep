@@ -144,9 +144,7 @@ pub fn delete_env(
         let keys = secret_keys(f);
         fs::remove_file(f).map_err(|e| format!("Cannot delete '{}': {e}", f.display()))?;
         // Best effort: a leftover store entry is harmless, the file is gone.
-        for k in keys {
-            let _ = secrets::delete(f, &k);
-        }
+        let _ = secrets::delete(f, &keys);
     }
     Ok(targets)
 }
@@ -179,6 +177,12 @@ pub fn rename_env(
     if let Some((_, dst)) = pairs.iter().find(|p| is_conflict(p)) {
         return Err(format!("Environment '{to}' already exists ('{}')", dst.display()));
     }
+    // Secrets move first, in one store write; the rollback below moves them back.
+    let moves: Vec<(PathBuf, PathBuf, String)> = pairs
+        .iter()
+        .flat_map(|(src, dst)| secret_keys(src).into_iter().map(|k| (src.clone(), dst.clone(), k)))
+        .collect();
+    secrets::rename(&moves).map_err(|e| format!("Cannot move secrets: {e}"))?;
     let mut done = 0;
     let mut failure = None;
     for (src, dst) in &pairs {
@@ -194,22 +198,18 @@ pub fn rename_env(
             failure = Some(format!("Cannot write env file '{}': {e}", first.display()));
         }
     }
-    let Some(err) = failure else {
-        // Best effort: on failure the value stays under the old file name (rename back restores it).
-        for (src, dst) in &pairs {
-            for k in secret_keys(dst) {
-                let _ = secrets::rename(src, dst, &k);
-            }
-        }
-        return Ok(pairs);
-    };
+    let Some(err) = failure else { return Ok(pairs) };
     // Roll back in reverse. Default slot is still free here (the write failed or never ran).
-    let stuck: Vec<String> = pairs[..done]
+    let mut stuck: Vec<String> = pairs[..done]
         .iter()
         .rev()
         .filter(|(src, dst)| fs::rename(dst, src).is_err())
         .map(|(src, dst)| format!("'{}' (was '{}')", dst.display(), src.display()))
         .collect();
+    let back: Vec<_> = moves.into_iter().map(|(src, dst, k)| (dst, src, k)).collect();
+    if let Err(e) = secrets::rename(&back) {
+        stuck.push(format!("secrets ({e})"));
+    }
     if stuck.is_empty() {
         Err(err)
     } else {
