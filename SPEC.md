@@ -771,7 +771,7 @@ Authorization: Bearer {{token}}
 }
 ```
 
-- Mark an env var secret with the long form `"secret": true`. The file holds the flag, never the value, so it is safe to commit. Each user sets their own value.
+- Mark an env var secret with the long form `"secret": true`. Beep never writes the value to the file. Before committing, remove any inline `value` from that entry. Each user sets their own value.
 - The value is stored per user, per env file + key, outside the project, in one file `<data dir>/beep/secrets.json` (AES-128-GCM encrypted). Data dir: Windows `%APPDATA%`, macOS `~/Library/Application Support`, Linux `$XDG_DATA_HOME` (else `~/.local/share`).
 - The encryption key is one random entry `beep` / `master-key` in the OS secret store, created on first use:
   - Windows: Credential Manager
@@ -1062,7 +1062,6 @@ Authorization: Bearer {{token}}
 | Feature                  | Status |
 | ------------------------ | ------ |
 | Environment: CLI `--env` | TBD    |
-| Secrets (keystore)       | Done (8.9.1) |
 | CLI `--env-var` override | TBD    |
 | cURL import              | TBD    |
 | Persistence variables    | TBD    |
