@@ -124,7 +124,7 @@ function keyOptions(close: string): Completion[] {
   return varIndex.all().map((e) => ({
     label: e.key,
     type: ICON_TYPE[e.icon],
-    detail: e.value ?? e.note ?? "",
+    detail: e.secret ? MASK : (e.value ?? e.note ?? ""),
     apply: e.key + close,
   }));
 }
@@ -200,14 +200,47 @@ function scopeChip(e: VarEntry, cls: string): HTMLElement {
   return chip;
 }
 
-/** Value input + copy button. `onCommit` is set when the value is editable. */
+const MASK = "••••••";
+
+/** `text` with every secret value (any scope, not only winners: nested / self-ref resolution
+ *  may use an overridden one) replaced by the mask. Ranges are merged first, so overlapping
+ *  secrets never leave part of one visible. */
+function maskSecrets(text: string): string {
+  const values = new Set<string>();
+  for (const w of varIndex.all()) {
+    for (const e of varIndex.lookup(w.key)) if (e.secret && e.value) values.add(e.value);
+  }
+  const ranges: [number, number][] = [];
+  for (const v of values) {
+    for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + 1)) ranges.push([i, i + v.length]);
+  }
+  if (ranges.length === 0) return text;
+  ranges.sort((a, b) => a[0] - b[0]);
+  let out = "";
+  let pos = 0;
+  let [start, end] = ranges[0];
+  for (const [s, e] of ranges.slice(1)) {
+    if (s < end) {
+      end = Math.max(end, e); // overlap: one masked span
+      continue;
+    }
+    out += text.slice(pos, start) + MASK;
+    pos = end;
+    [start, end] = [s, e];
+  }
+  return out + text.slice(pos, start) + MASK + text.slice(end);
+}
+
+/** Value input + copy button. `onCommit` is set when the value is editable. `secret` masks the input. */
 function valueField(
   value: string,
   placeholder: string,
   onCommit: ((v: string) => Promise<void>) | null,
+  secret = false,
 ): { dom: HTMLElement; flush: () => void } {
   const field = el("div", "cm-var-field");
   const input = document.createElement("input");
+  if (secret) input.type = "password";
   input.className = "cm-var-input";
   input.value = value;
   input.placeholder = placeholder;
@@ -313,6 +346,7 @@ function hoverView(inner: string, placeholder: string): TooltipView {
     winner.value ?? "",
     winner.value === null ? "(set at runtime)" : "",
     varIndex.canEdit(winner) ? (v) => varIndex.edit(winner, v) : null,
+    winner.secret,
   );
   dom.append(field.dom);
   view.destroy = field.flush;
@@ -320,10 +354,13 @@ function hoverView(inner: string, placeholder: string): TooltipView {
   // Final value with nested vars resolved (static scopes + client.vars, no scripts).
   const resolved = el("div", "cm-var-hover-resolved");
   dom.append(resolved);
+  const version = varIndex.version;
   varIndex
     .preview(placeholder)
     .then((v) => {
-      if (v !== placeholder && v !== winner.value) resolved.textContent = `= ${v}`;
+      // index changed meanwhile: the mask list may not match this result
+      if (varIndex.version !== version) return;
+      if (v !== placeholder && v !== winner.value) resolved.textContent = `= ${maskSecrets(v)}`;
     })
     .catch(() => {});
 
@@ -332,7 +369,7 @@ function hoverView(inner: string, placeholder: string): TooltipView {
     list.append(el("div", "cm-var-others-title", "Overridden"));
     for (const e of rest) {
       const row = el("div", "cm-var-other");
-      row.append(scopeChip(e, "cm-var-chip small"), el("span", "cm-var-value", e.value ?? "(runtime)"));
+      row.append(scopeChip(e, "cm-var-chip small"), el("span", "cm-var-value", e.secret ? MASK : (e.value ?? "(runtime)")));
       list.append(row);
     }
     dom.append(list);

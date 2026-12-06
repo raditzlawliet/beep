@@ -186,6 +186,9 @@ pub struct VarSource {
     pub scope: VarScope,
     pub value: String,
     pub origin: Option<String>,
+    /// Env var marked `"secret": true`: value comes from the OS secret store, UI masks it.
+    #[serde(default)]
+    pub secret: bool,
 }
 
 /// Every known variable value, highest precedence first (the first entry of a key wins).
@@ -198,11 +201,11 @@ pub fn collect_var_sources(
 ) -> Vec<VarSource> {
     let mut out = Vec::new();
     for (key, value) in client.entries() {
-        out.push(VarSource { key, scope: VarScope::Client, value, origin: None });
+        out.push(VarSource { key, scope: VarScope::Client, value, origin: None, secret: false });
     }
     for (scope, vars) in [(VarScope::Request, request), (VarScope::File, file)] {
         for (key, value) in VarStore::from_file_vars(vars).entries() {
-            out.push(VarSource { key, scope, value, origin: None });
+            out.push(VarSource { key, scope, value, origin: None, secret: false });
         }
     }
     out.extend(env.iter().rev().cloned());
@@ -386,8 +389,8 @@ mod tests {
             ParsedFileVariable { key: "a".into(), value: "file2".into() },
         ];
         let folder = vec![
-            VarSource { key: "a".into(), scope: VarScope::Folder, value: "root".into(), origin: Some("r".into()) },
-            VarSource { key: "a".into(), scope: VarScope::Folder, value: "deep".into(), origin: Some("d".into()) },
+            VarSource { key: "a".into(), scope: VarScope::Folder, value: "root".into(), origin: Some("r".into()), secret: false },
+            VarSource { key: "a".into(), scope: VarScope::Folder, value: "deep".into(), origin: Some("d".into()), secret: false },
         ];
         let got: Vec<String> = collect_var_sources(&client, &req, &file, &[], &folder)
             .into_iter()

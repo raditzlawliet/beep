@@ -16,3 +16,5 @@ async-trait = "0.1"
 http = "1.4"
 tokio = { version = "1", features = ["fs"] }
 rquickjs = "0.12.2"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+aes-gcm = "0.10"

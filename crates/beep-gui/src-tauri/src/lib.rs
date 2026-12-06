@@ -346,6 +346,25 @@ async fn set_env_var(
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
+/// Store a secret env value (`"key": { "secret": true }` in `file_path`).
+#[tauri::command(async)]
+fn set_secret(file_path: String, key: String, value: String) -> Result<(), String> {
+    beep_core::secrets::set(Path::new(&file_path), &key, &value)
+}
+
+/// Stored values of `keys` in env file `file_path` (unset keys left out). For the env table.
+#[tauri::command(async)]
+fn get_secrets(file_path: String, keys: Vec<String>) -> Result<std::collections::HashMap<String, String>, String> {
+    let file = Path::new(&file_path);
+    let mut out = std::collections::HashMap::new();
+    for k in keys {
+        if let Some(v) = beep_core::secrets::get(file, &k)? {
+            out.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
 /// Apply keys set/changed/removed between `before` and `after` onto `shared`.
 fn merge_client_var_changes(shared: &mut VarStore, before: &VarStore, after: &VarStore) {
     for (key, _) in before.entries() {
@@ -714,6 +733,7 @@ fn get_app_constants() -> AppConstants {
         default_headers: headers,
         version,
         dynamic_vars,
+        secret_store_weak: beep_core::secrets::is_weak(),
     }
 }
 
@@ -762,6 +782,8 @@ pub fn run() {
             load_env_selection,
             select_env,
             set_env_var,
+            set_secret,
+            get_secrets,
             create_env,
             delete_env,
             rename_env,

@@ -12,6 +12,7 @@ pub mod exec;
 pub mod executable;
 pub mod history;
 pub mod http_parser;
+pub mod secrets;
 pub mod types;
 pub mod vars_file;
 
